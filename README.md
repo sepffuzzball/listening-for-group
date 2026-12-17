@@ -1,0 +1,133 @@
+# LFG - Listening For Group
+
+LFG stands for **Listening For Group**: shared audiobook listening rooms that keep everyone on the same sentence. A host signs in, picks a book, and shares one link. Guests join from the link without an account, and play, pause, seeks, chapter jumps, and speed changes travel to the whole room.
+
+LFG stores no books of its own. It is a thin front end and sync layer for an Audiobookshelf (ABS) server - for example, a Monstrobook deployment - reached through `ABS_URL`. ABS supplies sign-in, libraries, covers, and audio streams; LFG adds rooms, synchronized playback, invite links, and listening history.
+
+## Requirements
+
+- Node 24 (the server uses built-in `node:sqlite`)
+- npm
+- An Audiobookshelf-compatible server reachable from LFG at `ABS_URL`
+
+## Run locally
+
+```sh
+npm ci
+npm run build
+ABS_URL=http://audiobooks.example:13378 npm start
+```
+
+Then open <http://localhost:3000>.
+
+`npm start` runs `node server/index.js` and serves the built front end from `dist/`. Nothing is loaded from `.env` automatically - pass variables inline, export them, or source the file yourself:
+
+```sh
+cp .env.example .env
+set -a; . ./.env; set +a
+npm start
+```
+
+### Development
+
+Run the API server and Vite as two processes:
+
+```sh
+# terminal 1: API on http://localhost:3000
+ABS_URL=http://audiobooks.example:13378 npm start
+
+# terminal 2: Vite dev server, proxies /api to http://localhost:3000
+npm run dev
+```
+
+The Vite proxy in `vite.config.js` forwards `/api` to `http://localhost:3000`.
+
+## Configuration
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `ABS_URL` | none | Base URL of the Audiobookshelf/Monstrobook server, for example `http://host:13378`. |
+| `DATA_DIR` | `./data` | Directory for the SQLite database. Created if missing. |
+| `PORT` | `3000` | HTTP listen port. |
+| `COOKIE_SECURE` | `false` | Set to `true` behind TLS so session cookies include `Secure`. |
+
+See [`.env.example`](.env.example) for a template. Remember that LFG does not read `.env` on its own.
+
+## User flows
+
+1. **Sign in** with ABS credentials. LFG keeps the session in memory and uses it to read books and stream media.
+2. **Open a room** from the library, or resume a book from **Continue listening**.
+3. **Invite listeners** with the room link (`/room/<roomId>`). Anyone with the link can join; guests get a generated name and no account is required. A guest can sign in while staying in the room.
+4. **Listen together.** The host controls playback. Guest controls are off by default; the host can enable **Let guests control playback**, after which anyone in the room can play, pause, seek, change speed, and jump chapters. Individual listeners can mute on their own device.
+5. **End the room** when finished. The invite link stops working immediately, and progress is saved to the host's and signed-in participants' history.
+6. **Resume later** from history. Resuming opens a new room with a fresh link; the old link stays invalid. The person who resumes becomes the room's new host, and guest controls start off again.
+
+## Sync model
+
+- The server owns the group clock: position, playing state, rate, and chapter/track boundaries. Clients poll room state once per second with one request in flight at a time. If no listener polls for 8 seconds, playback pauses automatically on the server.
+- Browsers play audio through LFG's `/api/rooms/<roomId>/audio/<trackIndex>` endpoint, which proxies `Range` requests to ABS using the server-side ABS login token. LFG does not transcode, so each browser must support the book's source audio format. Each client aligns itself to the shared clock, nudging playback rate for small drift and hard-seeking for large drift.
+- Browsers require a user gesture before playing audio. If a room is already playing when a guest joins, LFG shows a **Tap to enable sound** prompt; tapping it unlocks playback and resyncs to the group clock. Returning from a background tab, sleep, or a network drop resyncs the same way.
+- If the connection hiccups, the UI reconnects while local playback keeps going, then snaps back to the shared state.
+
+## Session history and link rotation
+
+- History is stored in SQLite under `DATA_DIR`, one entry per book/session shared by its signed-in participants, with progress and members. Positions are checkpointed while playing and on changes, ending, or idle expiry.
+- Open rooms live in server memory and expire after 30 minutes with no polling activity. Expiry preserves history under the same entry.
+- Each room has its own unguessable `roomId` in the link. Ending or resuming that entry rotates the room id, so previously shared links stop working. Resuming makes the resumer the new host and resets guest controls to off. Previous signed-in participants still share the history entry and can see the active **Room open** link there to rejoin.
+
+## Restarts and persistence
+
+- Logins (sessions, including the upstream ABS token) and open rooms are held in memory. Restarting the process signs everyone out and invalidates active room links, even though books and progress remain in SQLite.
+- Run a **single replica** only. Active rooms are per-process, and the SQLite database expects one writer with a `ReadWriteOnce` volume.
+
+## Containers
+
+The published image is `ghcr.io/sepffuzzball/listening-for-group:latest` (built on `node:24-slim`). It listens on port `3000`, stores data at `/data`, and runs as uid/gid `1000` (`node`).
+
+```sh
+docker run -d --name lfg \
+  -p 3000:3000 \
+  -v lfg-data:/data \
+  -e ABS_URL=http://audiobooks.example:13378 \
+  -e COOKIE_SECURE=true \
+  ghcr.io/sepffuzzball/listening-for-group:latest
+```
+
+Mount `/data` as a volume the container user (uid 1000) can write, and set `COOKIE_SECURE=true` when serving over HTTPS.
+
+## Security notes
+
+- **A room link is a bearer credential.** Anyone who has the link can join, see the room state, and stream the cover and audio for the current book. The media endpoints also allow direct download of the book's audio without an account. Share invite links only with people you trust, and end the room when done to rotate the link.
+- **Avoid logging room URLs.** Invite links appear in request paths. Access logs from a reverse proxy, ingress, CDN, or analytics capture the link and therefore grant access to anyone who can read those logs. Keep access logging minimal or redact `/room/` and `/api/rooms/` paths.
+- Serve LFG behind HTTPS and set `COOKIE_SECURE=true`. Cookies are `HttpOnly` and `SameSite=Lax`; state-changing `/api` requests require same-origin JSON.
+- Login attempts are rate-limited per IP. Failed and successful logins pass through ABS, whose credentials LFG never stores on disk.
+
+## Kubernetes and Flux
+
+Manifests live in `deploy/base` (Deployment, Service, PVC). Pushing to `main` triggers the release workflow, which automatically increments the patch version by workflow run number (`0.1.<run_number>`) and publishes two OCI artifacts to GHCR:
+
+- `ghcr.io/sepffuzzball/listening-for-group:0.1.<run_number>` - the app image
+- `ghcr.io/sepffuzzball/listening-for-group-manifests:0.1.<run_number>` - the rendered `deploy/base` manifests, with the Deployment pinned to that same version
+
+`deploy/flux.yaml` defines an `OCIRepository` (source API `v1`) in `flux-system` that tracks `>=0.1.0 <0.2.0` from the manifests repository, and a `Kustomization` in `flux-system` that builds that artifact into namespace `lfg`. Because the manifests and image are published together under one version, no Git writeback or manual image rollout step is needed. This requires a recent Flux with `source.toolkit.fluxcd.io/v1` OCIRepository support.
+
+The single-replica Deployment uses `Recreate`, mounts a 1Gi `ReadWriteOnce` PVC at `/data`, reads `ABS_URL` from a Secret named `lfg` in namespace `lfg`, and serves a `ClusterIP` on port `3000`. Ingress is left to the operator.
+
+Prerequisites:
+
+- A namespace named `lfg`
+- A Secret named `lfg` in namespace `lfg` with key `ABS_URL`
+- Read access to both GHCR packages. Either make both `listening-for-group` and `listening-for-group-manifests` public in GitHub, or supply credentials: a `secretRef` on the `OCIRepository` in `flux-system` for the manifests artifact, and an `imagePullSecrets` entry on the workload in `lfg` for the app image. The base manifests do not include an image pull secret, so add one if the image package stays private.
+
+```sh
+kubectl create namespace lfg
+kubectl -n lfg create secret generic lfg \
+  --from-literal=ABS_URL=http://audiobooks.example:13378
+kubectl apply -f deploy/flux.yaml
+```
+
+Rollouts happen automatically when a newer matching manifests artifact is published; Flux replaces the pod and the old version stops. Because logins and active rooms are in memory, **every rollout ends active rooms and signs everyone out** - listeners need the new invite link after the new pod is ready.
+
+Terminate TLS at your own ingress or reverse proxy. Proxies must forward `Range` headers and stream responses without buffering so audio seeking works. Set `COOKIE_SECURE=true` (already set in the Deployment) and keep access logging free of invite links where possible.
+
+> These instructions reflect the current commands and manifests; they have not been verified against a live deployment.

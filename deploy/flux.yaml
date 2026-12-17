@@ -1,0 +1,36 @@
+---
+# Flux resources for listening-for-group.
+#
+# The release workflow pushes deploy/base as an OCI artifact to
+# ghcr.io/sepffuzzball/listening-for-group-manifests:<VERSION> with the image
+# tag pinned to that same VERSION. Flux selects the newest matching semver
+# artifact, so manifests and image are published together (no race) and no
+# git writeback is needed.
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: listening-for-group
+  namespace: flux-system
+spec:
+  interval: 1m
+  url: oci://ghcr.io/sepffuzzball/listening-for-group-manifests
+  ref:
+    semver: ">=0.1.0 <0.2.0"
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: listening-for-group
+  namespace: flux-system
+spec:
+  interval: 1m
+  retryInterval: 1m
+  timeout: 5m
+  prune: true
+  wait: true
+  path: ./
+  targetNamespace: lfg
+  sourceRef:
+    kind: OCIRepository
+    name: listening-for-group
+    namespace: flux-system
