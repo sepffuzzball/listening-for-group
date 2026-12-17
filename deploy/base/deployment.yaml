@@ -45,6 +45,18 @@ spec:
                 secretKeyRef:
                   name: lfg
                   key: ABS_URL
+            - name: LFG_PUBLIC_URL
+              valueFrom:
+                secretKeyRef:
+                  name: lfg
+                  key: LFG_PUBLIC_URL
+                  optional: true
+            - name: ABS_PUBLIC_URL
+              valueFrom:
+                secretKeyRef:
+                  name: lfg
+                  key: ABS_PUBLIC_URL
+                  optional: true
           volumeMounts:
             - name: data
               mountPath: /data

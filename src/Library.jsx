@@ -1,32 +1,92 @@
-import { useEffect, useMemo, useState } from 'react';
-import { BookOpen, Headphones, Play, Radio, RotateCw, Search, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BookOpen, ChevronDown, Headphones, Play, Radio, RotateCw, Search, X } from 'lucide-react';
 import { api } from './api.js';
 import { navigate } from './router.jsx';
 import { formatDuration, formatTime, greeting } from './format.js';
 import Header from './Header.jsx';
 import Illustration from './Illustration.jsx';
-import { Alert, Button, Cover } from './ui.jsx';
+import { Alert, Button, Cover, Spinner } from './ui.jsx';
+
+const INITIAL_VISIBLE = 20;
+const REVEAL_CHUNK = 40;
+const MAX_PAGES = 500;
+const countFmt = new Intl.NumberFormat();
 
 export default function Library({ me, onRefresh, onSignOut }) {
-  const [books, setBooks] = useState({ status: 'loading', items: [], error: null });
+  // items: deduped books received so far; loading: a page request is in flight;
+  // done: the server reported no further pages; error: last page failed.
+  const [books, setBooks] = useState({ items: [], loading: true, done: false, error: null });
   const [query, setQuery] = useState('');
+  const [visible, setVisible] = useState(INITIAL_VISIBLE);
   const [busyKey, setBusyKey] = useState(null);
   const [actionError, setActionError] = useState('');
 
-  const loadBooks = async () => {
-    setBooks((b) => ({ ...b, status: 'loading', error: null }));
-    try {
-      const data = await api('/api/books');
-      setBooks({ status: 'ready', items: data?.books ?? [], error: null });
-    } catch (err) {
-      setBooks({ status: 'error', items: [], error: err.message });
+  const runRef = useRef(0);
+  const abortRef = useRef(null);
+  const seenRef = useRef(new Set());
+  const cursorRef = useRef('start');
+  const sentinelRef = useRef(null);
+
+  // Fetch pages one after another starting at the saved cursor. A newer run
+  // (retry, remount) or unmount invalidates older ones via runRef + abort.
+  const loadBooks = useCallback(async ({ reset = false } = {}) => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const run = ++runRef.current;
+    if (reset) {
+      seenRef.current = new Set();
+      cursorRef.current = 'start';
+      setBooks({ items: [], loading: true, done: false, error: null });
+    } else {
+      setBooks((b) => ({ ...b, loading: true, error: null }));
     }
-  };
+
+    let cursor = cursorRef.current;
+    const visited = new Set();
+    try {
+      for (let page = 0; cursor && page < MAX_PAGES; page += 1) {
+        visited.add(cursor);
+        const data = await api(`/api/books?cursor=${encodeURIComponent(cursor)}`, { signal: controller.signal });
+        if (run !== runRef.current) return;
+        const fresh = [];
+        for (const b of Array.isArray(data?.books) ? data.books : []) {
+          if (!b || b.id == null) continue;
+          const id = String(b.id);
+          if (seenRef.current.has(id)) continue;
+          seenRef.current.add(id);
+          fresh.push(b);
+        }
+        const raw = data?.nextCursor;
+        const next = typeof raw === 'string' && raw && !visited.has(raw) ? raw : null;
+        cursorRef.current = next;
+        cursor = next;
+        setBooks((b) => ({
+          items: fresh.length ? b.items.concat(fresh) : b.items,
+          loading: next !== null,
+          done: next === null,
+          error: null,
+        }));
+      }
+      if (cursor && run === runRef.current) {
+        // Page cap reached: stop rather than loop forever on a misbehaving cursor.
+        setBooks((b) => ({ ...b, loading: false, done: true }));
+      }
+    } catch (err) {
+      if (err?.name === 'AbortError' || run !== runRef.current) return;
+      // Keep everything received so far; Retry resumes from the failed cursor.
+      setBooks((b) => ({ ...b, loading: false, error: err?.message || 'Something went wrong.' }));
+    }
+  }, []);
 
   useEffect(() => {
     document.title = 'Library · Listening For Group';
-    loadBooks();
+    loadBooks({ reset: true });
     onRefresh();
+    return () => {
+      runRef.current += 1;
+      abortRef.current?.abort();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -39,6 +99,35 @@ export default function Library({ me, onRefresh, onSignOut }) {
       return terms.every((t) => hay.includes(t));
     });
   }, [books.items, query]);
+
+  const normalizedQuery = query.trim().toLowerCase();
+  useEffect(() => {
+    setVisible(INITIAL_VISIBLE);
+  }, [normalizedQuery]);
+
+  const shown = filtered.length > visible ? filtered.slice(0, visible) : filtered;
+  const hiddenCount = filtered.length - shown.length;
+  const revealMore = useCallback(() => setVisible((v) => v + REVEAL_CHUNK), []);
+
+  // Reveal the next chunk as the end of the grid nears. The observer is rebuilt
+  // after each reveal so a sentinel that is still on screen keeps paging.
+  useEffect(() => {
+    const el = sentinelRef.current;
+    if (!el || hiddenCount <= 0 || typeof IntersectionObserver === 'undefined') return undefined;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) revealMore();
+      },
+      { rootMargin: '0px 0px 600px 0px' },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [visible, hiddenCount, revealMore]);
+
+  const total = books.items.length;
+  const incomplete = !books.done;
+  const initialLoading = books.loading && total === 0;
+  const loadedLabel = `${countFmt.format(total)} ${total === 1 ? 'book' : 'books'}`;
 
   const createRoom = async (key, body) => {
     setBusyKey(key);
@@ -154,7 +243,13 @@ export default function Library({ me, onRefresh, onSignOut }) {
           <div className="section-head section-head-wrap">
             <div className="section-head-left">
               <h2 id="library-h" className="section-title">Library</h2>
-              {books.status === 'ready' && <span className="section-count">{books.items.length}</span>}
+              {total > 0 && <span className="section-count">{countFmt.format(total)}</span>}
+              {books.loading && total > 0 && (
+                <span className="load-status">
+                  <Spinner size={14} />
+                  Loading more&hellip;
+                </span>
+              )}
             </div>
             <div className="search">
               <Search className="input-icon" size={17} aria-hidden="true" />
@@ -169,7 +264,11 @@ export default function Library({ me, onRefresh, onSignOut }) {
             </div>
           </div>
 
-          {books.status === 'loading' && (
+          <p className="sr-only" role="status" aria-live="polite">
+            {initialLoading ? 'Loading the library' : books.done ? `Library loaded, ${loadedLabel}` : ''}
+          </p>
+
+          {initialLoading && (
             <div className="book-grid" aria-busy="true" aria-label="Loading books">
               {Array.from({ length: 8 }, (_, i) => (
                 <div key={i} className="book-card skeleton-card">
@@ -181,32 +280,53 @@ export default function Library({ me, onRefresh, onSignOut }) {
             </div>
           )}
 
-          {books.status === 'error' && (
-            <Alert action={<Button size="sm" variant="outline" icon={RotateCw} onClick={loadBooks}>Retry</Button>}>
-              Couldn&rsquo;t load the library. {books.error}
+          {books.error && (
+            <Alert
+              action={
+                <Button size="sm" variant="outline" icon={RotateCw} onClick={() => loadBooks()}>
+                  Retry
+                </Button>
+              }
+            >
+              {total > 0 ? (
+                <>
+                  Only part of the library loaded ({loadedLabel}). {books.error}
+                </>
+              ) : (
+                <>Couldn&rsquo;t load the library. {books.error}</>
+              )}
             </Alert>
           )}
 
-          {books.status === 'ready' && books.items.length === 0 && (
+          {normalizedQuery && incomplete && total > 0 && (
+            <p className="search-note">
+              {books.loading && <Spinner size={14} />}
+              {books.loading
+                ? `Searching the ${loadedLabel} loaded so far. Results will grow as the rest of the library arrives.`
+                : `Searching only the ${loadedLabel} that loaded. Retry to search the full library.`}
+            </p>
+          )}
+
+          {books.done && !books.error && total === 0 && (
             <div className="empty">
               <BookOpen size={20} aria-hidden="true" />
               <p>The library is empty for now. Once books are added they&rsquo;ll show up here.</p>
             </div>
           )}
 
-          {books.status === 'ready' && books.items.length > 0 && filtered.length === 0 && (
+          {total > 0 && filtered.length === 0 && (
             <div className="empty">
               <Search size={20} aria-hidden="true" />
               <p>
-                No books match &ldquo;{query.trim()}&rdquo;.{' '}
+                No books {incomplete ? 'loaded so far ' : ''}match &ldquo;{query.trim()}&rdquo;.{' '}
                 <button type="button" className="text-link" onClick={() => setQuery('')}>Clear search</button>
               </p>
             </div>
           )}
 
-          {books.status === 'ready' && filtered.length > 0 && (
+          {filtered.length > 0 && (
             <ul className="book-grid">
-              {filtered.map((b) => {
+              {shown.map((b) => {
                 const key = `b-${b.id}`;
                 return (
                   <li key={b.id} className="book-card">
@@ -234,6 +354,19 @@ export default function Library({ me, onRefresh, onSignOut }) {
                 );
               })}
             </ul>
+          )}
+
+          {hiddenCount > 0 && (
+            <div className="grid-more">
+              <div ref={sentinelRef} className="grid-sentinel" aria-hidden="true" />
+              <p className="grid-more-text">
+                Showing {countFmt.format(shown.length)} of {countFmt.format(filtered.length)}
+                {incomplete ? ' loaded so far' : ''}
+              </p>
+              <Button variant="outline" size="sm" icon={ChevronDown} onClick={revealMore}>
+                Show more
+              </Button>
+            </div>
           )}
         </section>
       </main>

@@ -436,6 +436,7 @@ export default function Room({ roomId, me, onAuthChange, onSignOut }) {
     >
       <SignInForm
         autoFocus
+        oidc={!!me.oidc}
         onSuccess={async () => {
           setSignInOpen(false);
           await onAuthChange();
@@ -505,6 +506,7 @@ export default function Room({ roomId, me, onAuthChange, onSignOut }) {
             {needsAuth ? (
               <div className="state-form">
                 <SignInForm
+                  oidc={!!me.oidc}
                   onSuccess={async () => {
                     await onAuthChange();
                     setFatal(null);

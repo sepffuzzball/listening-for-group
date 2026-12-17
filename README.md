@@ -46,21 +46,38 @@ The Vite proxy in `vite.config.js` forwards `/api` to `http://localhost:3000`.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `ABS_URL` | none | Base URL of the Audiobookshelf/Monstrobook server, for example `http://host:13378`. |
+| `ABS_URL` | none | Base URL of the Audiobookshelf/Monstrobook server, for example `http://host:13378`. May stay internal; normal API calls use it. |
+| `LFG_PUBLIC_URL` | none | Public root URL of LFG, for example `https://lfg.example.org` (no path). Setting it enables the **Sign in with OpenID Connect** button. |
+| `ABS_PUBLIC_URL` | `ABS_URL` | Public URL of the same ABS/Monstrobook server used in the browser OIDC flow, for example `https://books.example.org` or `https://books.example.org/abs`. Must be HTTPS, reachable from LFG, and have the correct public origin; `http://` is accepted only for loopback testing. |
 | `DATA_DIR` | `./data` | Directory for the SQLite database. Created if missing. |
 | `PORT` | `3000` | HTTP listen port. |
 | `COOKIE_SECURE` | `false` | Set to `true` behind TLS so session cookies include `Secure`. |
 
 See [`.env.example`](.env.example) for a template. Remember that LFG does not read `.env` on its own.
 
+## OpenID Connect sign-in
+
+OIDC is opt-in: set `LFG_PUBLIC_URL` to the public root of LFG and `ABS_PUBLIC_URL` to the public origin (including any subpath) of the same ABS/Monstrobook server. Setting `LFG_PUBLIC_URL` shows a **Sign in with OpenID Connect** button alongside password sign-in; invites and guest listening are unchanged.
+
+- Keep the existing ABS/Monstrobook OIDC (Authentik) integration. No separate LFG client or secret is needed in Authentik.
+- In the existing Authentik provider's allowed redirect URLs, register `https://books.example.org/auth/openid/mobile-redirect`, prefixed by any ABS subpath.
+- In ABS, under **Allowed Mobile Redirect URIs**, add `https://lfg.example.org/api/oidc/callback` exactly, with no wildcard.
+- LFG uses PKCE and a state value stored server-side with the session cookie. The callback must arrive in the same browser session, and the flow completes against the same ABS instance where it started.
+- Signing out of LFG clears the LFG session only; it does not perform single sign-out from ABS or the identity provider.
+
 ## User flows
 
-1. **Sign in** with ABS credentials. LFG keeps the session in memory and uses it to read books and stream media.
+1. **Sign in** with ABS credentials, or with **Sign in with OpenID Connect** when configured. LFG keeps the session in memory and uses it to read books and stream media.
 2. **Open a room** from the library, or resume a book from **Continue listening**.
 3. **Invite listeners** with the room link (`/room/<roomId>`). Anyone with the link can join; guests get a generated name and no account is required. A guest can sign in while staying in the room.
 4. **Listen together.** The host controls playback. Guest controls are off by default; the host can enable **Let guests control playback**, after which anyone in the room can play, pause, seek, change speed, and jump chapters. Individual listeners can mute on their own device.
 5. **End the room** when finished. The invite link stops working immediately, and progress is saved to the host's and signed-in participants' history.
 6. **Resume later** from history. Resuming opens a new room with a fresh link; the old link stays invalid. The person who resumes becomes the room's new host, and guest controls start off again.
+
+## Library and theme
+
+- The library shows about 20 books first, then reveals more in small chunks as you scroll or choose **Show more**. Books are fetched from ABS in pages of up to 200, and covers load lazily. Search filters the books loaded so far, so results are partial while pages are still arriving or after a partial load until **Retry** completes it.
+- The dark theme follows the system setting until you choose a theme with the toggle. Your choice is saved per device (browser storage) and applied before the page paints.
 
 ## Sync model
 
@@ -98,7 +115,7 @@ Mount `/data` as a volume the container user (uid 1000) can write, and set `COOK
 ## Security notes
 
 - **A room link is a bearer credential.** Anyone who has the link can join, see the room state, and stream the cover and audio for the current book. The media endpoints also allow direct download of the book's audio without an account. Share invite links only with people you trust, and end the room when done to rotate the link.
-- **Avoid logging room URLs.** Invite links appear in request paths. Access logs from a reverse proxy, ingress, CDN, or analytics capture the link and therefore grant access to anyone who can read those logs. Keep access logging minimal or redact `/room/` and `/api/rooms/` paths.
+- **Avoid logging room URLs and query strings.** Invite links appear in request paths, and OIDC callbacks carry `code` and `state` in the query string. Access logs from a reverse proxy, ingress, CDN, or analytics capture these values; keep access logging minimal or redact `/room/`, `/api/rooms/`, and OIDC callback query strings.
 - Serve LFG behind HTTPS and set `COOKIE_SECURE=true`. Cookies are `HttpOnly` and `SameSite=Lax`; state-changing `/api` requests require same-origin JSON.
 - Login attempts are rate-limited per IP. Failed and successful logins pass through ABS, whose credentials LFG never stores on disk.
 
@@ -111,12 +128,12 @@ Manifests live in `deploy/base` (Deployment, Service, PVC). Pushing to `main` tr
 
 `deploy/flux.yaml` defines an `OCIRepository` (source API `v1`) in `flux-system` that tracks `>=0.1.0 <0.2.0` from the manifests repository, and a `Kustomization` in `flux-system` that builds that artifact into namespace `lfg`. Because the manifests and image are published together under one version, no Git writeback or manual image rollout step is needed. This requires a recent Flux with `source.toolkit.fluxcd.io/v1` OCIRepository support.
 
-The single-replica Deployment uses `Recreate`, mounts a 1Gi `ReadWriteOnce` PVC at `/data`, reads `ABS_URL` from a Secret named `lfg` in namespace `lfg`, and serves a `ClusterIP` on port `3000`. Ingress is left to the operator.
+The single-replica Deployment uses `Recreate`, mounts a 1Gi `ReadWriteOnce` PVC at `/data`, reads `ABS_URL` as well as optional `LFG_PUBLIC_URL` and `ABS_PUBLIC_URL` keys from a Secret named `lfg` in namespace `lfg`, and serves a `ClusterIP` on port `3000`. Ingress is left to the operator.
 
 Prerequisites:
 
 - A namespace named `lfg`
-- A Secret named `lfg` in namespace `lfg` with key `ABS_URL`
+- A Secret named `lfg` in namespace `lfg` with key `ABS_URL` and, optionally, keys `LFG_PUBLIC_URL` and `ABS_PUBLIC_URL`
 - Read access to both GHCR packages. Either make both `listening-for-group` and `listening-for-group-manifests` public in GitHub, or supply credentials: a `secretRef` on the `OCIRepository` in `flux-system` for the manifests artifact, and an `imagePullSecrets` entry on the workload in `lfg` for the app image. The base manifests do not include an image pull secret, so add one if the image package stays private.
 
 ```sh
@@ -126,7 +143,15 @@ kubectl -n lfg create secret generic lfg \
 kubectl apply -f deploy/flux.yaml
 ```
 
-Rollouts happen automatically when a newer matching manifests artifact is published; Flux replaces the pod and the old version stops. Because logins and active rooms are in memory, **every rollout ends active rooms and signs everyone out** - listeners need the new invite link after the new pod is ready.
+To add OIDC later, patch the existing Secret with `stringData`. This updates only the named keys and leaves `ABS_URL` in place. A Secret change does not restart the pod, so roll the Deployment yourself:
+
+```sh
+kubectl -n lfg patch secret lfg --type merge \
+  -p '{"stringData":{"LFG_PUBLIC_URL":"https://lfg.example.org","ABS_PUBLIC_URL":"https://books.example.org"}}'
+kubectl -n lfg rollout restart deployment/listening-for-group
+```
+
+Rollouts happen automatically when a newer matching manifests artifact is published (for example, pushing to `main`); Flux replaces the pod and the old version stops. Because logins and active rooms are in memory, **every rollout - automatic or manual - ends active rooms and signs everyone out** - listeners need the new invite link after the new pod is ready.
 
 Terminate TLS at your own ingress or reverse proxy. Proxies must forward `Range` headers and stream responses without buffering so audio seeking works. Set `COOKIE_SECURE=true` (already set in the Deployment) and keep access logging free of invite links where possible.
 

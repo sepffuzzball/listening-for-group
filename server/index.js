@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createAbs } from './abs.js';
 import { createApp } from './app.js';
+import { createOidc } from './oidc.js';
 
 const dataDir = resolve(process.env.DATA_DIR || './data');
 mkdirSync(dataDir, { recursive: true });
@@ -10,7 +11,11 @@ const db = new DatabaseSync(join(dataDir, 'app.db'));
 
 const abs = createAbs(process.env.ABS_URL);
 const secure = process.env.COOKIE_SECURE === 'true';
-const app = createApp({ abs, db, secure });
+const oidc = createOidc(
+  process.env.LFG_PUBLIC_URL,
+  process.env.ABS_PUBLIC_URL || process.env.ABS_URL
+);
+const app = createApp({ abs, db, secure, oidc });
 
 let port = 3000;
 if (process.env.PORT !== undefined && process.env.PORT !== '') {

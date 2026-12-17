@@ -10,7 +10,7 @@ const PASS = { host: 'host-pw', friend: 'friend-pw' };
 const COVER = Uint8Array.from({ length: 32 }, (_, i) => i + 1);
 const AUDIO = Uint8Array.from({ length: 10 }, (_, i) => i + 10);
 const issued = [];
-const calls = { cover: [], audio: [] };
+const calls = { cover: [], audio: [], bookPage: [] };
 const BOOK = {
   id: 'b1', title: 'Book One', author: 'A. Author', duration: 300,
   tracks: [{ start: 0, duration: 100, ino: 'i0' }, { start: 100, duration: 200, ino: 'i1' }],
@@ -27,6 +27,17 @@ const abs = {
     return { user: USERS[username], token };
   },
   async books() { return [structuredClone(BOOK)]; },
+  async bookPage(token, cursor) {
+    calls.bookPage.push({ token, cursor });
+    if (cursor === 'c1') {
+      return {
+        books: [{ id: 'b2', title: 'Book Two', author: 'B. Author', duration: 120 }],
+        nextCursor: 'c2'
+      };
+    }
+    if (cursor === 'c2') return { books: [], nextCursor: null };
+    throw Object.assign(new Error('invalid cursor'), { status: 400 });
+  },
   async book(_token, id) { return structuredClone(id === 'b1' ? BOOK : null); },
   async cover(token, bookId) {
     calls.cover.push({ token, bookId });
@@ -173,6 +184,31 @@ test('cover and Range audio proxy without leaking secrets', async (t) => {
   const call = calls.audio.at(-1); eq(call.bookId, 'b1');
   eq(call.ino, 'i1'); eq(call.range, 'bytes=10-19'); ok(issued.includes(call.token));
   clean(await room(host, id));
+});
+
+test('paged books require auth and pass cursor through', async (t) => {
+  const { host, anon } = await setup(t);
+  eq((await anon.get('/api/books?cursor=c1')).status, 401);
+  eq(calls.bookPage.length, 0);
+  await login(host, 'host');
+  let r = await host.get('/api/books?cursor=c1');
+  eq(r.status, 200);
+  let page = await r.json();
+  deq(page, {
+    books: [{ id: 'b2', title: 'Book Two', author: 'B. Author', duration: 120 }],
+    nextCursor: 'c2'
+  });
+  clean(page);
+  const call = calls.bookPage.at(-1);
+  eq(call.cursor, 'c1');
+  ok(issued.includes(call.token));
+  r = await host.get('/api/books?cursor=c2');
+  eq(r.status, 200);
+  deq(await r.json(), { books: [], nextCursor: null });
+  r = await host.get('/api/books');
+  eq(r.status, 200);
+  deq((await r.json()).books.map((b) => b.id), ['b1']);
+  eq((await host.get('/api/books?cursor=bad')).status, 400);
 });
 
 test('ending records history and resume invalidates old link', async (t) => {

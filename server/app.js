@@ -69,6 +69,14 @@ function isPlainObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function isValidReturnTo(value) {
+  if (typeof value !== 'string') return false;
+  if (value === '/') return true;
+  return /^\/room\/[A-Za-z0-9_-]+\/?$/.test(value);
+}
+
+const OIDC_FLOW_TTL_MS = 10 * 60 * 1000;
+
 function parseCookies(header) {
   const out = {};
   if (typeof header !== 'string' || !header) return out;
@@ -261,7 +269,7 @@ async function proxyMedia(res, fetchUpstream, kind, signal) {
   }
 }
 
-export function createApp({ abs, db, secure = false } = {}) {
+export function createApp({ abs, db, secure = false, oidc = null } = {}) {
   const app = express();
   app.disable('x-powered-by');
 
@@ -279,7 +287,11 @@ export function createApp({ abs, db, secure = false } = {}) {
 
   function sweepExpired(now = Date.now()) {
     for (const [sid, session] of sessions) {
-      if (session.expiresAt <= now) sessions.delete(sid);
+      if (session.expiresAt <= now) {
+        sessions.delete(sid);
+      } else if (session.oidcFlow && session.oidcFlow.expiresAt <= now) {
+        delete session.oidcFlow;
+      }
     }
     for (const [key, rec] of loginFailures) {
       if (rec.resetAt <= now) loginFailures.delete(key);
@@ -473,7 +485,7 @@ export function createApp({ abs, db, secure = false } = {}) {
     if (user) {
       history = sanitizeHistory(rooms.history(user));
     }
-    res.json({ user, history });
+    res.json({ user, history, oidc: Boolean(oidc) });
   });
 
   app.post('/api/login', async (req, res) => {
@@ -512,7 +524,94 @@ export function createApp({ abs, db, secure = false } = {}) {
     res.json({ user: null });
   });
 
+  app.post('/api/oidc/start', async (req, res) => {
+    const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+    if (checkLoginLimit(ip)) {
+      res.set('Retry-After', String(Math.ceil(LOGIN_WINDOW_MS / 1000)));
+      throw httpError(429, 'Too many login attempts');
+    }
+    const body = isPlainObject(req.body) ? req.body : {};
+    const returnTo = body.returnTo;
+    if (!isValidReturnTo(returnTo)) {
+      throw httpError(400, 'Invalid returnTo');
+    }
+    if (!oidc) throw httpError(404, 'Not found');
+    const session = getSession(req, res);
+    let flow;
+    try {
+      flow = await oidc.start();
+    } catch {
+      recordLoginFailure(ip);
+      throw httpError(503, 'Sign-in unavailable');
+    }
+    if (
+      !flow || typeof flow !== 'object' ||
+      typeof flow.url !== 'string' || !flow.url ||
+      typeof flow.state !== 'string' || !flow.state
+    ) {
+      recordLoginFailure(ip);
+      throw httpError(503, 'Sign-in unavailable');
+    }
+    session.oidcFlow = {
+      flow,
+      returnTo,
+      expiresAt: Date.now() + OIDC_FLOW_TTL_MS
+    };
+    res.json({ url: flow.url });
+  });
+
+  app.get('/api/oidc/callback', async (req, res) => {
+    if (!oidc) throw httpError(404, 'Not found');
+    const session = getSession(req, res);
+    const pending = session.oidcFlow;
+    delete session.oidcFlow;
+    const returnTo = pending && isValidReturnTo(pending.returnTo) ? pending.returnTo : '/';
+    const fail = () => res.redirect(303, `${returnTo}?signin=failed`);
+    try {
+      if (!pending || typeof pending !== 'object') return fail();
+      if (!Number.isFinite(pending.expiresAt) || pending.expiresAt <= Date.now()) return fail();
+      const flow = pending.flow;
+      if (!flow || typeof flow !== 'object') return fail();
+      if (typeof flow.state !== 'string' || !flow.state) return fail();
+      const code = req.query.code;
+      const state = req.query.state;
+      if (typeof code !== 'string' || !code || code.length > 8192) return fail();
+      if (req.query.error !== undefined) return fail();
+      if (typeof state !== 'string' || state !== flow.state) return fail();
+      const result = await oidc.finish(flow, code);
+      const user = result && sanitizeUser(result.user);
+      const token = result ? result.token : null;
+      if (!user || user.id === undefined || user.id === null || token === null || token === undefined) {
+        return fail();
+      }
+      const currentSid = getCookieSid(req);
+      if (!currentSid || currentSid !== session.sid || sessions.get(currentSid) !== session) {
+        return fail();
+      }
+      rotateSession(req, res, user, token);
+      res.redirect(303, returnTo);
+    } catch {
+      fail();
+    }
+  });
+
   app.get('/api/books', requireAuth, async (req, res) => {
+    if (req.query.cursor !== undefined) {
+      let result;
+      try {
+        result = await abs.bookPage(req.token, req.query.cursor);
+      } catch (err) {
+        throw normalizeUpstream(err);
+      }
+      if (!result || typeof result !== 'object' || !Array.isArray(result.books)) {
+        throw httpError(503, 'Upstream unavailable');
+      }
+      res.json({
+        books: result.books,
+        nextCursor: result.nextCursor === undefined ? null : result.nextCursor
+      });
+      return;
+    }
     let books;
     try {
       books = await abs.books(req.token);

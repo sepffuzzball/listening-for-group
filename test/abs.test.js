@@ -59,6 +59,53 @@ test('missing base URL allows creation and use fails with safe 503', async (t) =
   await assert.rejects(() => nonHttp.login('u', 'p'), { status: 503 });
 });
 
+test('bookPage returns first catalog page with limit 20 and next cursor', async (t) => {
+  const calls = mountFetch(t, (call) => {
+    assert.equal(call.headers.authorization, 'Bearer example');
+    if (call.url.endsWith('/api/libraries')) {
+      return jsonResponse({
+        libraries: [
+          { id: 'lib-pod', mediaType: 'podcast' },
+          { id: 'lib-books', mediaType: 'book' },
+        ],
+      });
+    }
+    if (call.url.endsWith('/api/libraries/lib-books/items?limit=20&page=0&minified=1&sort=media.metadata.title')) {
+      return jsonResponse({
+        results: [
+          {
+            id: 'b1',
+            media: {
+              duration: 120,
+              metadata: { title: 'First Book', authors: [{ name: 'A. Author' }] },
+            },
+          },
+          {
+            id: 2,
+            media: {
+              duration: '45',
+              metadata: { title: 'Second Book', authorName: 'B. Author' },
+            },
+          },
+        ],
+        total: 25,
+      });
+    }
+    throw new Error(`unexpected request ${call.url}`);
+  });
+
+  const abs = createAbs('http://abs.local');
+  const result = await abs.bookPage({ accessToken: 'example' }, 'start');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].url, 'http://abs.local/api/libraries');
+  assert.match(calls[1].url, /[?&]limit=20(&|$)/);
+  assert.deepEqual(result.books, [
+    { id: 'b1', title: 'First Book', author: 'A. Author', duration: 120 },
+    { id: '2', title: 'Second Book', author: 'B. Author', duration: 45 },
+  ]);
+  assert.equal(result.nextCursor, '0:0');
+});
+
 test('login posts credentials with token flag, preserves subpath, and reads modern tokens', async (t) => {
   const calls = mountFetch(t, (call) => {
     assert.equal(call.url, 'https://abs.example/audiobookshelf/login');

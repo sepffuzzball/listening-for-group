@@ -6,7 +6,7 @@ import { initials } from './format.js';
 export function Logo({ size = 36, className = '' }) {
   return (
     <svg className={`logo-mark ${className}`} width={size} height={size} viewBox="0 0 40 40" aria-hidden="true">
-      <rect width="40" height="40" rx="11" fill="var(--forest)" />
+      <rect width="40" height="40" rx="11" fill="var(--logo-bg)" />
       <path d="M11.5 19.5v-2.2C11.5 11 15.3 8 20 8s8.5 3 8.5 9.3v2.2" fill="none" stroke="#fffbf3" strokeWidth="2.2" strokeLinecap="round" />
       <rect x="9" y="16.8" width="4.6" height="7.2" rx="2" fill="var(--gold)" />
       <rect x="26.4" y="16.8" width="4.6" height="7.2" rx="2" fill="var(--gold)" />

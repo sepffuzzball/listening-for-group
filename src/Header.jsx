@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { LogIn, LogOut } from 'lucide-react';
+import ThemeToggle from './ThemeToggle.jsx';
 import { Avatar, Brand, Button } from './ui.jsx';
 
 export default function Header({ user, loading, onSignIn, onSignOut, children }) {
@@ -10,6 +11,7 @@ export default function Header({ user, loading, onSignIn, onSignOut, children })
         <Brand to="/" size={34} />
         <div className="header-right">
           {children}
+          <ThemeToggle />
           {user ? (
             <div className="user-chip">
               <Avatar name={user.name} size={30} />

@@ -1,3 +1,5 @@
+import { createCatalog, mapBookSummary, resolveTitle, resolveAuthor } from './catalog.js';
+
 const DEFAULT_TIMEOUT_MS = 5000;
 const PAGE_LIMIT = 200;
 const MAX_PAGES = 500;
@@ -91,35 +93,6 @@ function pickTrackIno(track) {
   return extractInoFromContentUrl(track.contentUrl);
 }
 
-function resolveAuthor(metadata) {
-  if (!metadata || typeof metadata !== 'object') return '';
-  if (typeof metadata.authorName === 'string' && metadata.authorName.trim()) {
-    return metadata.authorName.trim();
-  }
-  const authors = metadata.authors;
-  if (Array.isArray(authors)) {
-    const names = [];
-    for (const author of authors) {
-      if (typeof author === 'string' && author.trim()) {
-        names.push(author.trim());
-      } else if (author && typeof author === 'object') {
-        if (typeof author.name === 'string' && author.name.trim()) {
-          names.push(author.name.trim());
-        }
-      }
-    }
-    if (names.length > 0) return names.join(', ');
-  } else if (typeof authors === 'string' && authors.trim()) {
-    return authors.trim();
-  }
-  return '';
-}
-
-function resolveTitle(metadata) {
-  if (!metadata || typeof metadata !== 'object') return '';
-  return typeof metadata.title === 'string' ? metadata.title : '';
-}
-
 function buildTracks(media) {
   const tracks = [];
   let cursor = 0;
@@ -175,23 +148,6 @@ function buildChapters(rawChapters) {
   return chapters;
 }
 
-function mapBookSummary(item) {
-  if (!item || typeof item !== 'object') return null;
-  let id;
-  if (typeof item.id === 'string' && item.id) id = item.id;
-  else if (typeof item.id === 'number' && Number.isFinite(item.id)) id = String(item.id);
-  else return null;
-  const media = item.media && typeof item.media === 'object' ? item.media : {};
-  const metadata = media.metadata && typeof media.metadata === 'object' ? media.metadata : {};
-  const duration = toNonNegativeNumber(media.duration);
-  return {
-    id,
-    title: resolveTitle(metadata),
-    author: resolveAuthor(metadata),
-    duration: duration === null ? 0 : duration,
-  };
-}
-
 function isOkResponse(res) {
   if (typeof res.ok === 'boolean') return res.ok;
   return res.status >= 200 && res.status < 300;
@@ -225,6 +181,34 @@ function getAccessToken(token) {
     if (typeof token.token === 'string' && token.token) return token.token;
   }
   return null;
+}
+
+export function parseLogin(body) {
+  const user = body && typeof body === 'object' ? body.user : null;
+  if (!user || typeof user !== 'object') {
+    throw absError(502, 'Invalid login response from Audiobookshelf');
+  }
+  let accessToken = null;
+  if (typeof user.accessToken === 'string' && user.accessToken) accessToken = user.accessToken;
+  else if (typeof user.token === 'string' && user.token) accessToken = user.token;
+  if (!accessToken) {
+    throw absError(502, 'Audiobookshelf login did not return a token');
+  }
+  let id;
+  if (typeof user.id === 'string' && user.id) id = user.id;
+  else if (typeof user.id === 'number' && Number.isFinite(user.id)) id = String(user.id);
+  else throw absError(502, 'Audiobookshelf login did not return a user');
+  const name = typeof user.username === 'string'
+    ? user.username
+    : (typeof user.name === 'string' ? user.name : '');
+  const refreshToken = typeof user.refreshToken === 'string' && user.refreshToken
+    ? user.refreshToken
+    : null;
+
+  return {
+    user: { id, name },
+    token: { accessToken, refreshToken },
+  };
 }
 
 export function createAbs(baseUrl, options = {}) {
@@ -437,31 +421,7 @@ export function createAbs(baseUrl, options = {}) {
       throw err;
     }
 
-    const user = body && typeof body === 'object' ? body.user : null;
-    if (!user || typeof user !== 'object') {
-      throw absError(502, 'Invalid login response from Audiobookshelf');
-    }
-    let accessToken = null;
-    if (typeof user.accessToken === 'string' && user.accessToken) accessToken = user.accessToken;
-    else if (typeof user.token === 'string' && user.token) accessToken = user.token;
-    if (!accessToken) {
-      throw absError(502, 'Audiobookshelf login did not return a token');
-    }
-    let id;
-    if (typeof user.id === 'string' && user.id) id = user.id;
-    else if (typeof user.id === 'number' && Number.isFinite(user.id)) id = String(user.id);
-    else throw absError(502, 'Audiobookshelf login did not return a user');
-    const name = typeof user.username === 'string'
-      ? user.username
-      : (typeof user.name === 'string' ? user.name : '');
-    const refreshToken = typeof user.refreshToken === 'string' && user.refreshToken
-      ? user.refreshToken
-      : null;
-
-    return {
-      user: { id, name },
-      token: { accessToken, refreshToken },
-    };
+    return parseLogin(body);
   }
 
   async function listLibraryBooks(token, libraryId) {
@@ -602,5 +562,12 @@ export function createAbs(baseUrl, options = {}) {
     return ctx.res;
   }
 
-  return { login, books, book, cover, audio };
+  return {
+    login,
+    books,
+    book,
+    cover,
+    audio,
+    bookPage: createCatalog(authenticatedJson).bookPage,
+  };
 }
