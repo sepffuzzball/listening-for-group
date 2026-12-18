@@ -1590,6 +1590,66 @@ body > #root > .center-screen {
   grid-area: chapters;
 }
 
+/* Collapsible chapter list: the whole heading row is the toggle. */
+.chapters-heading {
+  display: block;
+  margin: -8px -10px;
+}
+
+.chapters-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.chapters-toggle:hover {
+  background: var(--surface-2);
+}
+
+.chapters-toggle > svg:first-child {
+  flex: none;
+  color: var(--terracotta);
+}
+
+.chapters-toggle-hint {
+  margin-left: auto;
+  font-family: var(--sans);
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.chapters-chevron {
+  flex: none;
+  color: var(--muted);
+  transition: transform 0.2s ease;
+}
+
+.chapters-toggle[aria-expanded='true'] .chapters-chevron {
+  transform: rotate(180deg);
+}
+
+.chapters-region[hidden] {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chapters-toggle,
+  .chapters-chevron {
+    transition: none;
+  }
+}
+
 .room-side {
   grid-area: side;
   display: flex;

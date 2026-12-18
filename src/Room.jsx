@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
-import { Check, Copy, Hand, ListMusic, LogIn, Radio, RotateCw, Share2, Square, Unplug, Volume2, WifiOff } from 'lucide-react';
+import { Check, ChevronDown, Copy, Hand, ListMusic, LogIn, Radio, RotateCw, Share2, Square, Unplug, Volume2, WifiOff } from 'lucide-react';
 import { api } from './api.js';
 import { Link } from './router.jsx';
 import { clamp, findChapterIndex, findTrackIndex, formatTime } from './format.js';
@@ -68,6 +68,12 @@ export default function Room({ roomId, me, onAuthChange, onSignOut }) {
   const [endOpen, setEndOpen] = useState(false);
   const [ending, setEnding] = useState(false);
   const [copied, setCopied] = useState(false);
+  // Chapter titles can spoil the story, so the list starts collapsed for
+  // everyone and resets whenever a different room is opened.
+  const [chaptersOpen, setChaptersOpen] = useState(false);
+  useEffect(() => {
+    setChaptersOpen(false);
+  }, [roomId]);
   const [toast, showToast] = useToast();
   const [, tick] = useReducer((x) => x + 1, 0);
 
@@ -765,27 +771,42 @@ export default function Room({ roomId, me, onAuthChange, onSignOut }) {
 
         {chapters.length > 0 && (
           <section className="panel room-chapters" aria-labelledby="chapters-h">
-            <h2 id="chapters-h" className="panel-title">
-              <ListMusic size={16} aria-hidden="true" /> Chapters
-              <span className="section-count">{chapters.length}</span>
+            <h2 id="chapters-h" className="panel-title chapters-heading">
+              <button
+                type="button"
+                className="chapters-toggle"
+                aria-expanded={chaptersOpen}
+                aria-controls="chapters-region"
+                onClick={() => setChaptersOpen((open) => !open)}
+              >
+                <ListMusic size={16} aria-hidden="true" />
+                <span>Chapters</span>
+                <span className="section-count">{chapters.length}</span>
+                <span className="chapters-toggle-hint">{chaptersOpen ? 'Hide' : 'Show'}</span>
+                <ChevronDown size={18} aria-hidden="true" className="chapters-chevron" />
+              </button>
             </h2>
-            <ol className="chapter-list">
-              {chapters.map((c, i) => (
-                <li key={`${c.start}-${i}`}>
-                  <button
-                    type="button"
-                    className={`chapter ${i === chapterIdx ? 'is-current' : ''}`}
-                    disabled={!canControl}
-                    aria-current={i === chapterIdx ? 'true' : undefined}
-                    onClick={() => seekTo(c.start)}
-                  >
-                    <span className="chapter-num">{i + 1}</span>
-                    <span className="chapter-title">{c.title}</span>
-                    <span className="chapter-time">{formatTime(c.start)}</span>
-                  </button>
-                </li>
-              ))}
-            </ol>
+            <div id="chapters-region" className="chapters-region" hidden={!chaptersOpen}>
+              {chaptersOpen && (
+                <ol className="chapter-list">
+                  {chapters.map((c, i) => (
+                    <li key={`${c.start}-${i}`}>
+                      <button
+                        type="button"
+                        className={`chapter ${i === chapterIdx ? 'is-current' : ''}`}
+                        disabled={!canControl}
+                        aria-current={i === chapterIdx ? 'true' : undefined}
+                        onClick={() => seekTo(c.start)}
+                      >
+                        <span className="chapter-num">{i + 1}</span>
+                        <span className="chapter-title">{c.title}</span>
+                        <span className="chapter-time">{formatTime(c.start)}</span>
+                      </button>
+                    </li>
+                  ))}
+                </ol>
+              )}
+            </div>
           </section>
         )}
 
