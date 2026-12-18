@@ -39,6 +39,9 @@ const LOGIN_LIMIT = 10;
 const LOGIN_WINDOW_MS = 10 * 60 * 1000;
 const MAX_GUEST_SESSIONS = 10000;
 const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/avif', 'image/webp', 'image/gif']);
+const MAX_ROOM_STREAMS = 64;
+const MAX_APP_STREAMS = 512;
+const SSE_HEARTBEAT_MS = 20 * 1000;
 
 let VERSION = process.env.npm_package_version || '0.0.0';
 try {
@@ -275,6 +278,89 @@ export function createApp({ abs, db, secure = false, oidc = null } = {}) {
 
   const rooms = new Rooms(db);
   app.locals.rooms = rooms;
+
+  const roomStreams = new WeakMap();
+  let activeRoomStreams = 0;
+
+  function writeClient(client, chunk) {
+    const { res, room, entry } = client;
+    if (client.closed || res.writableEnded || res.destroyed) {
+      removeClient(room, entry, client);
+      return false;
+    }
+    let okWrite;
+    try {
+      okWrite = res.write(chunk);
+    } catch {
+      removeClient(room, entry, client);
+      return false;
+    }
+    if (!okWrite) {
+      try { res.end(); } catch { /* ignore */ }
+      removeClient(room, entry, client);
+      return false;
+    }
+    return true;
+  }
+
+  function removeClient(room, entry, client) {
+    if (client.closed) return;
+    client.closed = true;
+    if (client.counted) {
+      client.counted = false;
+      activeRoomStreams -= 1;
+    }
+    if (client.timer) {
+      clearInterval(client.timer);
+      client.timer = null;
+    }
+    client.res.removeListener('close', client.onClose);
+    client.res.removeListener('error', client.onClose);
+    client.req.removeListener('aborted', client.onClose);
+    entry.clients.delete(client);
+    if (entry.clients.size === 0) {
+      const signal = room.mediaController?.signal;
+      if (signal) signal.removeEventListener('abort', entry.onAbort);
+      if (roomStreams.get(room) === entry) roomStreams.delete(room);
+    }
+  }
+
+  function broadcastEntry(entry, payload) {
+    for (const client of [...entry.clients]) {
+      writeClient(client, payload);
+    }
+  }
+
+  function broadcastRoomChange(room) {
+    const entry = roomStreams.get(room);
+    if (!entry) return;
+    broadcastEntry(entry, 'data: change\n\n');
+  }
+
+  function ensureRoomEntry(room) {
+    const existing = roomStreams.get(room);
+    if (existing) return existing;
+    const entry = { clients: new Set(), onAbort: null };
+    entry.onAbort = () => {
+      const signal = room.mediaController?.signal;
+      if (signal) signal.removeEventListener('abort', entry.onAbort);
+      broadcastEntry(entry, 'data: change\n\n');
+      for (const client of [...entry.clients]) {
+        const { res } = client;
+        if (!client.closed && !res.writableEnded && !res.destroyed) {
+          try { res.end(); } catch { /* ignore */ }
+        }
+        removeClient(room, entry, client);
+      }
+      if (entry.clients.size === 0 && roomStreams.get(room) === entry) {
+        roomStreams.delete(room);
+      }
+    };
+    roomStreams.set(room, entry);
+    const signal = room.mediaController?.signal;
+    if (signal) signal.addEventListener('abort', entry.onAbort, { once: true });
+    return entry;
+  }
 
   const sessions = new Map();
   const loginFailures = new Map();
@@ -700,6 +786,53 @@ export function createApp({ abs, db, secure = false, oidc = null } = {}) {
     await proxyMedia(res, () => abs.audio(room.token, bookId, track.ino, range), 'audio', room.mediaController?.signal);
   });
 
+  app.get('/api/rooms/:roomId/events', (req, res) => {
+    const room = getRoom(req.params.roomId);
+    const existing = roomStreams.get(room);
+    if (
+      activeRoomStreams >= MAX_APP_STREAMS ||
+      (existing && existing.clients.size >= MAX_ROOM_STREAMS)
+    ) {
+      res.status(204).end();
+      return;
+    }
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-store, no-transform');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.setHeader('Connection', 'keep-alive');
+    if (req.socket && typeof req.socket.setNoDelay === 'function') req.socket.setNoDelay(true);
+    if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+    const entry = ensureRoomEntry(room);
+    const client = {
+      req,
+      res,
+      room,
+      entry,
+      timer: null,
+      closed: false,
+      counted: false,
+      onClose: null,
+    };
+    client.onClose = () => removeClient(room, entry, client);
+    entry.clients.add(client);
+    activeRoomStreams += 1;
+    client.counted = true;
+    res.once('close', client.onClose);
+    res.once('error', client.onClose);
+    req.once('aborted', client.onClose);
+
+    if (!writeClient(client, ': connected\n\n')) return;
+    client.timer = setInterval(() => {
+      writeClient(client, ': keepalive\n\n');
+    }, SSE_HEARTBEAT_MS);
+    if (typeof client.timer.unref === 'function') client.timer.unref();
+
+    const signal = room.mediaController?.signal;
+    if (signal && signal.aborted) entry.onAbort();
+  });
+
   app.post('/api/rooms/:roomId/end', requireAuth, (req, res) => {
     const visitor = toVisitor(req.session);
     rooms.end(req.params.roomId, visitor);
@@ -717,7 +850,10 @@ export function createApp({ abs, db, secure = false, oidc = null } = {}) {
     const session = getSession(req, res);
     const visitor = toVisitor(session);
     if (!isPlainObject(req.body)) throw httpError(400, 'Invalid patch');
-    const state = rooms.state(req.params.roomId, visitor, req.body);
+    const expectedListenerId = req.get('X-LFG-Listener');
+    const state = rooms.state(req.params.roomId, visitor, req.body, expectedListenerId);
+    const room = rooms.get(req.params.roomId);
+    broadcastRoomChange(room);
     res.json(state);
   });
 

@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 
 const CHECKPOINT_MS = 10_000;
 const LISTENER_TTL_MS = 8_000;
@@ -250,6 +250,8 @@ export class Rooms {
       playing: false,
       rate: 1,
       guestControl: false,
+      listenerKey: randomBytes(32).toString('hex'),
+      overrides: new Map(),
       listeners: new Map(),
       hadListeners: false,
       members,
@@ -327,7 +329,110 @@ export class Rooms {
     room.members.add(visitor.user.id);
   }
 
-  state(roomId, rawVisitor, patch) {
+  listenerId(room, internalKey) {
+    return createHmac('sha256', room.listenerKey).update(internalKey).digest('hex');
+  }
+
+  canControl(room, publicId, isOwner) {
+    if (isOwner) return true;
+    const override = room.overrides.get(publicId);
+    return override !== undefined ? override : room.guestControl;
+  }
+
+  validatePatch(room, patch, isOwner, publicId) {
+    assertObject(patch, 'patch');
+    const allowed = ['guestControl', 'listenerControl', 'playing', 'position', 'rate'];
+    const keys = Object.keys(patch);
+    if (keys.length === 0) throw fail(400, 'patch must not be empty');
+    for (const k of keys) {
+      if (!allowed.includes(k)) throw fail(400, `unknown patch field: ${k}`);
+    }
+    if ('guestControl' in patch && 'listenerControl' in patch) {
+      throw fail(400, 'guestControl and listenerControl cannot be combined');
+    }
+    if ('guestControl' in patch) {
+      if (typeof patch.guestControl !== 'boolean') throw fail(400, 'guestControl must be boolean');
+      if (!isOwner) throw fail(403, 'only the owner may change guestControl');
+    }
+    if ('listenerControl' in patch) {
+      assertObject(patch.listenerControl, 'listenerControl');
+      for (const k of Object.keys(patch.listenerControl)) {
+        if (!['id', 'allowed'].includes(k)) {
+          throw fail(400, `unknown listenerControl field: ${k}`);
+        }
+      }
+      if (typeof patch.listenerControl.id !== 'string' || !patch.listenerControl.id) {
+        throw fail(400, 'listenerControl.id is required');
+      }
+      if (typeof patch.listenerControl.allowed !== 'boolean') {
+        throw fail(400, 'listenerControl.allowed must be boolean');
+      }
+      if (!isOwner) throw fail(403, 'only the owner may change listenerControl');
+      let target = null;
+      for (const listener of room.listeners.values()) {
+        if (listener.id === patch.listenerControl.id) {
+          target = listener;
+          break;
+        }
+      }
+      if (!target) throw fail(400, 'listenerControl target is not a current listener');
+      if (target.owner) throw fail(400, 'listenerControl target cannot be the owner');
+    }
+    const canControl = this.canControl(room, publicId, isOwner);
+    if ('playing' in patch) {
+      if (typeof patch.playing !== 'boolean') throw fail(400, 'playing must be boolean');
+      if (!canControl) throw fail(403, 'not allowed to control playback');
+    }
+    if ('position' in patch) {
+      if (typeof patch.position !== 'number' || !Number.isFinite(patch.position)) {
+        throw fail(400, 'position must be a finite number');
+      }
+      if (!canControl) throw fail(403, 'not allowed to control playback');
+    }
+    if ('rate' in patch) {
+      if (typeof patch.rate !== 'number' || !Number.isFinite(patch.rate)) {
+        throw fail(400, 'rate must be a finite number');
+      }
+      if (patch.rate < 0.5 || patch.rate > 3) throw fail(400, 'rate must be between 0.5 and 3');
+      if (!canControl) throw fail(403, 'not allowed to control playback');
+    }
+  }
+
+  applyPatch(room, patch, now) {
+    if ('guestControl' in patch) {
+      room.guestControl = patch.guestControl;
+      room.overrides.clear();
+    }
+    if ('listenerControl' in patch) {
+      room.overrides.set(patch.listenerControl.id, patch.listenerControl.allowed);
+    }
+    if ('rate' in patch) {
+      this.sync(room, now);
+      room.rate = patch.rate;
+      room.anchor = now;
+    }
+    if ('position' in patch) {
+      const clamped = Math.min(Math.max(patch.position, 0), room.book.duration);
+      room.position = clamped;
+      room.anchor = now;
+      if (clamped >= room.book.duration) room.playing = false;
+    }
+    if ('playing' in patch) {
+      if (patch.playing) {
+        this.sync(room, now);
+        if (room.position >= room.book.duration) room.position = 0;
+        room.playing = true;
+        room.anchor = now;
+      } else {
+        this.sync(room, now);
+        room.playing = false;
+        room.anchor = now;
+      }
+    }
+    this.checkpoint(room, now);
+  }
+
+  state(roomId, rawVisitor, patch, expectedListenerId = undefined) {
     const now = Date.now();
     this.expireIdle(now);
     const room = this.rooms.get(roomId);
@@ -340,13 +445,24 @@ export class Rooms {
 
     this.pruneListeners(room, now);
     const isOwner = Boolean(visitor.user && visitor.user.id === room.ownerId);
-    const key = visitor.sid !== null
-      ? `sid:${visitor.sid}`
-      : visitor.user
-        ? `user:${visitor.user.id}`
+    const internalKey = visitor.user
+      ? `user:${visitor.user.id}`
+      : visitor.sid !== null
+        ? `sid:${visitor.sid}`
         : 'anon';
-    room.listeners.set(key, {
-      name: visitor.name || (visitor.user ? visitor.user.name : '') || '',
+    const publicId = this.listenerId(room, internalKey);
+
+    if (patch !== undefined) {
+      if (expectedListenerId !== undefined && expectedListenerId !== publicId) {
+        throw fail(409, 'Listener changed. Try again.');
+      }
+      this.validatePatch(room, patch, isOwner, publicId);
+    }
+
+    const name = visitor.name || (visitor.user ? visitor.user.name : '') || '';
+    room.listeners.set(internalKey, {
+      id: publicId,
+      name,
       owner: isOwner,
       lastSeen: now,
     });
@@ -354,67 +470,12 @@ export class Rooms {
     this.recordMembership(room, visitor, now);
 
     if (patch !== undefined) {
-      assertObject(patch, 'patch');
-      const canControl = isOwner || room.guestControl;
-      const keys = Object.keys(patch);
-      for (const k of keys) {
-        if (!['guestControl', 'playing', 'position', 'rate'].includes(k)) {
-          throw fail(400, `unknown patch field: ${k}`);
-        }
-      }
-      if ('guestControl' in patch) {
-        if (typeof patch.guestControl !== 'boolean') throw fail(400, 'guestControl must be boolean');
-        if (!isOwner) throw fail(403, 'only the owner may change guestControl');
-      }
-      if ('playing' in patch) {
-        if (typeof patch.playing !== 'boolean') throw fail(400, 'playing must be boolean');
-        if (!canControl) throw fail(403, 'not allowed to control playback');
-      }
-      if ('position' in patch) {
-        if (typeof patch.position !== 'number' || !Number.isFinite(patch.position)) {
-          throw fail(400, 'position must be a finite number');
-        }
-        if (!canControl) throw fail(403, 'not allowed to control playback');
-      }
-      if ('rate' in patch) {
-        if (typeof patch.rate !== 'number' || !Number.isFinite(patch.rate)) {
-          throw fail(400, 'rate must be a finite number');
-        }
-        if (patch.rate < 0.5 || patch.rate > 3) throw fail(400, 'rate must be between 0.5 and 3');
-        if (!canControl) throw fail(403, 'not allowed to control playback');
-      }
-
-      if ('guestControl' in patch) room.guestControl = patch.guestControl;
-      if ('rate' in patch) {
-        this.sync(room, now);
-        room.rate = patch.rate;
-        room.anchor = now;
-      }
-      if ('position' in patch) {
-        const clamped = Math.min(Math.max(patch.position, 0), room.book.duration);
-        room.position = clamped;
-        room.anchor = now;
-        if (clamped >= room.book.duration) room.playing = false;
-      }
-      if ('playing' in patch) {
-        if (patch.playing) {
-          this.sync(room, now);
-          if (room.position >= room.book.duration) room.position = 0;
-          room.playing = true;
-          room.anchor = now;
-        } else {
-          this.sync(room, now);
-          room.playing = false;
-          room.anchor = now;
-        }
-      }
-      this.checkpoint(room, now);
+      this.applyPatch(room, patch, now);
     }
 
     const after = this.sync(room, now);
     if (after.pausedAtEnd) this.checkpoint(room, now);
-    const finalOwner = Boolean(visitor.user && visitor.user.id === room.ownerId);
-    const finalCanControl = finalOwner || room.guestControl;
+    const finalCanControl = this.canControl(room, publicId, isOwner);
     return {
       title: room.book.title,
       author: room.book.author,
@@ -423,10 +484,17 @@ export class Rooms {
       playing: room.playing,
       rate: room.rate,
       guestControl: room.guestControl,
-      isOwner: finalOwner,
+      isOwner,
       canControl: finalCanControl,
-      listeners: [...room.listeners.values()].map((l) => ({ name: l.name, owner: l.owner })),
-      name: visitor.name || (visitor.user ? visitor.user.name : '') || '',
+      serverTime: now,
+      listeners: [...room.listeners.values()].map((l) => ({
+        id: l.id,
+        name: l.name,
+        owner: l.owner,
+        self: l.id === publicId,
+        canControl: this.canControl(room, l.id, l.owner),
+      })),
+      name,
       tracks: room.book.tracks.map((t) => ({ start: t.start, duration: t.duration })),
       chapters: room.book.chapters.map((c) => ({ title: c.title, start: c.start, end: c.end })),
     };

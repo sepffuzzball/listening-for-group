@@ -78,7 +78,20 @@ test('create, get, state shape hides token and ino', (t) => {
   assert.equal(state.name, 'Owner');
   assert.deepEqual(state.tracks, [{ start: 0, duration: 50 }, { start: 50, duration: 50 }]);
   assert.deepEqual(state.chapters, [{ title: 'Ch 1', start: 0, end: 40 }, { title: 'Ch 2', start: 40, end: 100 }]);
-  assert.deepEqual(state.listeners, [{ name: 'Owner', owner: true }]);
+  assert.equal(state.serverTime, clock.now());
+  assert.equal(state.listeners.length, 1);
+  assert.equal(typeof state.listeners[0].id, 'string');
+  assert.ok(state.listeners[0].id.length >= 32);
+  assert.deepEqual(Object.keys(state.listeners[0]).sort(), ['canControl', 'id', 'name', 'owner', 'self']);
+  assert.deepEqual(
+    {
+      name: state.listeners[0].name,
+      owner: state.listeners[0].owner,
+      self: state.listeners[0].self,
+      canControl: state.listeners[0].canControl,
+    },
+    { name: 'Owner', owner: true, self: true, canControl: true },
+  );
   assert.ok(!('token' in state));
   assert.ok(!JSON.stringify(state).includes('secret-ino'));
   assert.ok(!JSON.stringify(state).includes('tok-1'));
@@ -488,4 +501,263 @@ test('interval checkpoint every 10 seconds', (t) => {
   const row = db.prepare('SELECT position FROM history WHERE id = ?').get(rooms.get(roomId).historyId);
   assert.ok(row.position >= 10, `expected checkpointed position >= 10, got ${row.position}`);
   assert.equal(rooms.state(roomId, ownerVisitor).playing, true);
+});
+
+test('listener ids are opaque, deterministic per room, and distinct for guests and signed-in sessions', (t) => {
+  const clock = withClock(t);
+  const db = makeDb();
+  const rooms = new Rooms(db);
+  t.after(() => rooms.close());
+
+  const roomId = rooms.create(OWNER, BOOK, 'tok-ids');
+  const guestA = { sid: 'secret-sid-a', name: 'Same Name', user: null };
+  const guestB = { sid: 'secret-sid-b', name: 'Same Name', user: null };
+
+  const ownerState = rooms.state(roomId, ownerVisitor);
+  const ownerId = ownerState.listeners.find((l) => l.self).id;
+  assert.equal(ownerState.canControl, true);
+  assert.equal(ownerState.serverTime, clock.now());
+
+  const stateA = rooms.state(roomId, guestA);
+  const idA = stateA.listeners.find((l) => l.self).id;
+  assert.equal(stateA.canControl, false);
+  assert.equal(stateA.listeners.find((l) => l.self).canControl, false);
+
+  const stateB = rooms.state(roomId, guestB);
+  const idB = stateB.listeners.find((l) => l.self).id;
+  assert.notEqual(idA, idB);
+  assert.notEqual(idA, ownerId);
+  assert.notEqual(idB, ownerId);
+  assert.equal(stateB.listeners.filter((l) => l.self).length, 1);
+  assert.equal(stateB.listeners.find((l) => l.self).id, idB);
+  assert.equal(stateB.listeners.filter((l) => l.name === 'Same Name').length, 2);
+
+  // Public ids stay stable across polls and exist even for guests with identical names.
+  const stateA2 = rooms.state(roomId, guestA);
+  assert.equal(stateA2.listeners.find((l) => l.self).id, idA);
+  assert.equal(stateA2.listeners.find((l) => l.self).name, 'Same Name');
+
+  // No raw session or user identifiers leak in state.
+  const stateJson = JSON.stringify(stateA2);
+  assert.ok(!stateJson.includes('secret-sid-a'));
+  assert.ok(!stateJson.includes('secret-sid-b'));
+  assert.ok(!stateJson.includes('s-owner'));
+  assert.ok(!stateJson.includes('sid:'));
+
+  // A signed-in user keeps one listener id across different sessions.
+  const memberSessionA = { sid: 'member-session-a', name: 'Member', user: MEMBER };
+  const memberSessionB = { sid: 'member-session-b', name: 'Member', user: MEMBER };
+  rooms.state(roomId, memberSessionA);
+  const memberState = rooms.state(roomId, memberSessionB);
+  const memberEntries = memberState.listeners.filter((l) => l.name === 'Member');
+  assert.equal(memberEntries.length, 1);
+  assert.equal(memberEntries[0].self, true);
+  const memberId = memberEntries[0].id;
+  const memberAgain = rooms.state(roomId, memberSessionA);
+  assert.equal(memberAgain.listeners.find((l) => l.self).id, memberId);
+  const memberJson = JSON.stringify(memberAgain);
+  assert.ok(!memberJson.includes('member-session-a'));
+  assert.ok(!memberJson.includes('member-session-b'));
+  assert.ok(!memberJson.includes('user:u2'));
+  assert.ok(!memberJson.includes('"u2"'));
+
+  // Different rooms use different opaque ids for the same listener.
+  const otherRoom = rooms.create(OWNER, BOOK2, 'tok-ids-2');
+  const otherState = rooms.state(otherRoom, memberSessionA);
+  assert.notEqual(otherState.listeners.find((l) => l.self).id, memberId);
+
+  // Listener identifiers are not persisted in SQLite.
+  const dbDump = JSON.stringify(db.prepare('SELECT * FROM history').all())
+    + JSON.stringify(db.prepare('SELECT * FROM memberships').all());
+  for (const id of [ownerId, idA, idB, memberId]) {
+    assert.ok(!dbDump.includes(id));
+  }
+
+  // serverTime advances with the clock.
+  clock.advance(1_234);
+  assert.equal(rooms.state(roomId, guestA).serverTime, clock.now());
+});
+
+test('bulk guestControl resets all overrides, including offline targets and selective denies', (t) => {
+  const clock = withClock(t);
+  const db = makeDb();
+  const rooms = new Rooms(db);
+  t.after(() => rooms.close());
+
+  const roomId = rooms.create(OWNER, BOOK, 'tok-bulk');
+  rooms.state(roomId, ownerVisitor);
+  const guestA = { sid: 'sid-bulk-a', name: 'A', user: null };
+  const guestB = { sid: 'sid-bulk-b', name: 'B', user: null };
+  let stateA = rooms.state(roomId, guestA);
+  const idA = stateA.listeners.find((l) => l.self).id;
+  let stateB = rooms.state(roomId, guestB);
+  const idB = stateB.listeners.find((l) => l.self).id;
+
+  // Individual grant while default guestControl is off.
+  let s = rooms.state(roomId, ownerVisitor, { listenerControl: { id: idA, allowed: true } });
+  assert.equal(s.guestControl, false);
+  assert.equal(s.listeners.find((l) => l.id === idA).canControl, true);
+  assert.equal(s.listeners.find((l) => l.id === idB).canControl, false);
+
+  // Bulk allow all clears overrides, so both listeners can control.
+  s = rooms.state(roomId, ownerVisitor, { guestControl: true });
+  assert.equal(s.guestControl, true);
+  assert.equal(s.listeners.find((l) => l.id === idA).canControl, true);
+  assert.equal(s.listeners.find((l) => l.id === idB).canControl, true);
+
+  // Selective deny after bulk allow.
+  s = rooms.state(roomId, ownerVisitor, { listenerControl: { id: idB, allowed: false } });
+  assert.equal(s.guestControl, true);
+  assert.equal(s.listeners.find((l) => l.id === idA).canControl, true);
+  assert.equal(s.listeners.find((l) => l.id === idB).canControl, false);
+  assertThrowsStatus(() => rooms.state(roomId, guestB, { position: 5 }), 403);
+  assert.equal(rooms.state(roomId, guestA, { position: 5 }).position, 5);
+
+  // Allow all again clears the deny override.
+  s = rooms.state(roomId, ownerVisitor, { guestControl: true });
+  assert.equal(s.listeners.find((l) => l.id === idB).canControl, true);
+
+  // Selective deny then disallow all clears the override; allow all again permits everyone.
+  s = rooms.state(roomId, ownerVisitor, { listenerControl: { id: idA, allowed: false } });
+  assert.equal(s.listeners.find((l) => l.id === idA).canControl, false);
+  s = rooms.state(roomId, ownerVisitor, { guestControl: false });
+  assert.equal(s.guestControl, false);
+  assert.equal(s.listeners.every((l) => l.canControl === l.owner), true);
+  s = rooms.state(roomId, ownerVisitor, { guestControl: true });
+  assert.equal(s.listeners.find((l) => l.id === idA).canControl, true);
+
+  // A bulk reset clears an override even while that listener is offline.
+  s = rooms.state(roomId, ownerVisitor, { listenerControl: { id: idA, allowed: false } });
+  assert.equal(s.listeners.find((l) => l.id === idA).canControl, false);
+  clock.advance(9_000);
+  s = rooms.state(roomId, ownerVisitor);
+  assert.equal(s.listeners.some((l) => l.id === idA), false);
+  s = rooms.state(roomId, ownerVisitor, { guestControl: true });
+  assert.equal(s.guestControl, true);
+  stateA = rooms.state(roomId, guestA);
+  assert.equal(stateA.canControl, true);
+  assert.equal(stateA.listeners.find((l) => l.id === idA).canControl, true);
+});
+
+test('individual grants survive presence TTL and reset on room resume', (t) => {
+  const clock = withClock(t);
+  const db = makeDb();
+  const rooms = new Rooms(db);
+  t.after(() => rooms.close());
+
+  const roomId = rooms.create(OWNER, BOOK, 'tok-persist');
+  rooms.state(roomId, ownerVisitor);
+  const guest = { sid: 'sid-persist', name: 'Persist', user: null };
+  let s = rooms.state(roomId, guest);
+  const guestId = s.listeners.find((l) => l.self).id;
+  s = rooms.state(roomId, ownerVisitor, { listenerControl: { id: guestId, allowed: true } });
+  assert.equal(s.listeners.find((l) => l.id === guestId).canControl, true);
+  assert.equal(rooms.state(roomId, guest).canControl, true);
+
+  clock.advance(9_000);
+  s = rooms.state(roomId, ownerVisitor);
+  assert.equal(s.listeners.some((l) => l.id === guestId), false);
+  // A listener must be currently listed to be targeted, even though its override persists.
+  assertThrowsStatus(
+    () => rooms.state(roomId, ownerVisitor, { listenerControl: { id: guestId, allowed: false } }),
+    400,
+  );
+
+  s = rooms.state(roomId, guest);
+  assert.equal(s.listeners.find((l) => l.self).id, guestId);
+  assert.equal(s.canControl, true);
+  assert.equal(rooms.state(roomId, ownerVisitor).guestControl, false);
+
+  const historyId = rooms.history(OWNER)[0].id;
+  rooms.end(roomId, ownerVisitor);
+  const resumedId = rooms.create(OWNER, BOOK, 'tok-persist-resumed', historyId);
+  s = rooms.state(resumedId, ownerVisitor);
+  assert.equal(s.guestControl, false);
+  s = rooms.state(resumedId, guest);
+  assert.equal(s.canControl, false);
+  assert.notEqual(s.listeners.find((l) => l.self).id, guestId);
+});
+
+test('malformed and forbidden patches are atomic', (t) => {
+  withClock(t);
+  const db = makeDb();
+  const rooms = new Rooms(db);
+  t.after(() => rooms.close());
+
+  const roomId = rooms.create(OWNER, BOOK, 'tok-atomic');
+  const ownerState = rooms.state(roomId, ownerVisitor);
+  const ownerId = ownerState.listeners[0].id;
+  const guestA = { sid: 'sid-atomic-a', name: 'A', user: null };
+  const guestB = { sid: 'sid-atomic-b', name: 'B', user: null };
+  const aState = rooms.state(roomId, guestA);
+  const idA = aState.listeners.find((l) => l.self).id;
+  const bState = rooms.state(roomId, guestB);
+  const idB = bState.listeners.find((l) => l.self).id;
+
+  rooms.state(roomId, ownerVisitor, { listenerControl: { id: idA, allowed: true } });
+  rooms.state(roomId, ownerVisitor, { position: 10 });
+
+  const bad = [
+    [400, ownerVisitor, { guestControl: true, listenerControl: { id: idA, allowed: false } }],
+    [400, ownerVisitor, { listenerControl: null }],
+    [400, ownerVisitor, { listenerControl: [] }],
+    [400, ownerVisitor, { listenerControl: { id: idA } }],
+    [400, ownerVisitor, { listenerControl: { id: idA, allowed: 'yes' } }],
+    [400, ownerVisitor, { listenerControl: { id: 42, allowed: true } }],
+    [400, ownerVisitor, { listenerControl: { id: '', allowed: true } }],
+    [400, ownerVisitor, { listenerControl: { id: idA, allowed: true, extra: 1 } }],
+    [400, ownerVisitor, { listenerControl: { id: 'missing', allowed: true } }],
+    [400, ownerVisitor, { listenerControl: { id: ownerId, allowed: false } }],
+    [400, ownerVisitor, { listenerControl: { id: idA, allowed: false }, bogus: true }],
+    [400, ownerVisitor, { listenerControl: { id: idA, allowed: false }, position: 50, rate: 9 }],
+    [403, guestA, { listenerControl: { id: idB, allowed: true }, playing: true }],
+    [400, anonVisitor, { rate: 9 }],
+  ];
+  for (const [status, visitor, patch] of bad) {
+    assertThrowsStatus(() => rooms.state(roomId, visitor, patch), status);
+  }
+
+  const after = rooms.state(roomId, ownerVisitor);
+  assert.equal(after.guestControl, false);
+  assert.equal(after.position, 10);
+  assert.equal(after.playing, false);
+  assert.equal(after.rate, 1);
+  assert.equal(after.listeners.find((l) => l.id === idA).canControl, true);
+  assert.equal(after.listeners.find((l) => l.id === idB).canControl, false);
+  assert.equal(after.listeners.some((l) => l.name === 'Guest'), false);
+
+  // A controller cannot grant permissions, but can still control playback itself.
+  assertThrowsStatus(
+    () => rooms.state(roomId, guestA, { listenerControl: { id: idB, allowed: true } }),
+    403,
+  );
+  const controlled = rooms.state(roomId, guestA, { position: 15 });
+  assert.equal(controlled.position, 15);
+  assert.equal(controlled.canControl, true);
+});
+
+test('empty patches are rejected before any mutation', (t) => {
+  withClock(t);
+  const db = makeDb();
+  const rooms = new Rooms(db);
+  t.after(() => rooms.close());
+
+  const roomId = rooms.create(OWNER, BOOK, 'tok-empty');
+  rooms.state(roomId, ownerVisitor);
+  const guest = { sid: 'sid-empty', name: 'Empty Guest', user: null };
+
+  assertThrowsStatus(() => rooms.state(roomId, guest, {}), 400);
+  assertThrowsStatus(() => rooms.state(roomId, ownerVisitor, {}), 400);
+
+  // The rejected guest request did not register the guest or alter state.
+  let s = rooms.state(roomId, ownerVisitor);
+  assert.equal(s.position, 0);
+  assert.equal(s.playing, false);
+  assert.equal(s.guestControl, false);
+  assert.equal(s.listeners.some((l) => l.name === 'Empty Guest'), false);
+
+  // GET state without a patch still works and registers the visitor normally.
+  s = rooms.state(roomId, guest);
+  assert.equal(s.name, 'Empty Guest');
+  assert.equal(s.listeners.some((l) => l.name === 'Empty Guest' && l.self), true);
 });

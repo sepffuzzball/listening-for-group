@@ -53,14 +53,14 @@ const abs = {
 
 function jar(base) {
   const cookies = new Map();
-  async function req(path, method = 'GET', body, extra) {
+  async function req(path, method = 'GET', body, extra, signal) {
     const headers = new Headers(extra);
     if (cookies.size) headers.set('cookie', [...cookies].map(([k, v]) => `${k}=${v}`).join('; '));
     if (method === 'POST') {
       headers.set('content-type', 'application/json');
       body = JSON.stringify(body ?? {});
     }
-    const res = await fetch(base + path, { method, headers, body });
+    const res = await fetch(base + path, { method, headers, body, signal });
     for (const raw of res.headers.getSetCookie()) {
       const [pair] = raw.split(';');
       const i = pair.indexOf('=');
@@ -70,7 +70,7 @@ function jar(base) {
     }
     return res;
   }
-  return { get: (p, h) => req(p, 'GET', undefined, h), post: (p, b) => req(p, 'POST', b) };
+  return { get: (p, h, s) => req(p, 'GET', undefined, h, s), post: (p, b, h) => req(p, 'POST', b, h) };
 }
 
 async function setup(t) {
@@ -103,6 +103,46 @@ async function room(j, id) {
   return r.json();
 }
 
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+function sseClient(response) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let ended = false;
+  async function nextBlock(ms = 2000) {
+    const deadline = Date.now() + ms;
+    for (;;) {
+      const idx = buffer.indexOf('\n\n');
+      if (idx !== -1) {
+        const block = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 2);
+        return { block, done: false };
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error('SSE read timed out');
+      const { value, done } = await withTimeout(reader.read(), remaining, 'SSE read');
+      if (done) {
+        ended = true;
+        return { block: null, done: true };
+      }
+      buffer += decoder.decode(value, { stream: true });
+    }
+  }
+  async function close() {
+    if (ended) return;
+    try { await withTimeout(reader.cancel(), 2000, 'SSE cancel'); } catch { /* ignore */ }
+    ended = true;
+  }
+  return { nextBlock, close, get ended() { return ended; } };
+}
+
 test('auth boundaries and session lifecycle', async (t) => {
   const { host, friend, anon } = await setup(t);
   let r = await anon.get('/api/me');
@@ -133,20 +173,30 @@ test('membership, guest name, defaults, and opt-in control', async (t) => {
   eq(s.title, 'Book One'); eq(s.author, 'A. Author'); eq(s.duration, 300);
   eq(s.position, 0); eq(s.playing, false); eq(s.rate, 1);
   eq(s.guestControl, false); eq(s.isOwner, true); eq(s.canControl, true); eq(s.name, 'Host');
-  deq(s.listeners, [{ name: 'Host', owner: true }]);
+  ok(typeof s.serverTime === 'number' && Number.isFinite(s.serverTime));
+  eq(s.listeners.length, 1);
+  ok(typeof s.listeners[0].id === 'string' && s.listeners[0].id.length > 0);
+  deq({ ...s.listeners[0], id: 'id' }, {
+    id: 'id', name: 'Host', owner: true, self: true, canControl: true
+  });
   deq(s.tracks, BOOK.tracks.map(({ start, duration }) => ({ start, duration })));
   deq(s.chapters, BOOK.chapters);
   clean(s);
   const gs = await room(anon, id);
   ok(typeof gs.name === 'string' && gs.name.trim().length > 0); ok(gs.name !== 'Host');
   eq(gs.isOwner, false); eq(gs.canControl, false); eq(gs.guestControl, false);
-  ok(gs.listeners.some((l) => l.name === gs.name && l.owner === false));
+  ok(gs.listeners.some((l) => l.name === gs.name && l.owner === false &&
+    l.self === true && l.canControl === false));
   const fs = await room(friend, id);
   eq(fs.name, 'Friend'); eq(fs.isOwner, false); eq(fs.canControl, false);
+  ok(fs.listeners.some((l) => l.name === 'Friend' && l.owner === false &&
+    l.self === true && l.canControl === false));
   s = await room(host, id);
   eq(s.listeners.length, 3);
-  ok(s.listeners.some((l) => l.name === 'Friend' && l.owner === false));
-  ok(s.listeners.some((l) => l.name === gs.name && l.owner === false));
+  ok(s.listeners.some((l) => l.name === 'Friend' && l.owner === false &&
+    l.self === false && l.canControl === false));
+  ok(s.listeners.some((l) => l.name === gs.name && l.owner === false &&
+    l.self === false && l.canControl === false));
   eq((await friend.post(`/api/rooms/${id}/end`, {})).status, 403);
   eq((await friend.post(`/api/rooms/${id}`, { playing: true, position: 20, rate: 1.5 })).status, 403);
   let r = await host.post(`/api/rooms/${id}`, { guestControl: true });
@@ -230,4 +280,118 @@ test('ending records history and resume invalidates old link', async (t) => {
   eq(s.position, 75); eq(s.isOwner, true);
   eq((await friend.get(`/api/rooms/${newId}`)).status, 200);
   missing((await host.get(`/api/rooms/${oldId}`)).status);
+});
+
+test('room event stream hints successful control and closes on end', async (t) => {
+  const { host, friend } = await setup(t);
+  await login(host, 'host'); await login(friend, 'friend');
+  const id = await createRoom(host, { bookId: 'b1' });
+  const ac = new AbortController();
+  let sse;
+  try {
+    const r = await host.get(`/api/rooms/${id}/events`, undefined, ac.signal);
+    eq(r.status, 200);
+    eq(r.headers.get('content-type'), 'text/event-stream');
+    const cacheControl = r.headers.get('cache-control') || '';
+    ok(cacheControl.includes('no-store'));
+    ok(cacheControl.includes('no-transform'));
+    eq(r.headers.get('x-accel-buffering'), 'no');
+    sse = sseClient(r);
+    let ev = await sse.nextBlock(2000);
+    eq(ev.done, false);
+    eq(ev.block, ': connected');
+
+    const presence = await room(friend, id);
+    eq(presence.listeners.length, 1);
+    eq(presence.listeners[0].name, 'Friend');
+    eq(presence.listeners[0].self, true);
+
+    const control = await host.post(`/api/rooms/${id}`, { playing: true, position: 12, rate: 1.25 });
+    ok(control.ok);
+    ev = await sse.nextBlock(2000);
+    eq(ev.done, false);
+    eq(ev.block, 'data: change');
+
+    const ended = await host.post(`/api/rooms/${id}/end`, {});
+    ok(ended.ok);
+    ev = await sse.nextBlock(2000);
+    eq(ev.done, false);
+    eq(ev.block, 'data: change');
+    ev = await sse.nextBlock(2000);
+    eq(ev.done, true);
+    ok(sse.ended);
+  } finally {
+    if (sse) await sse.close();
+    ac.abort();
+  }
+});
+
+test('individual listener control grants over HTTP', async (t) => {
+  const { host, anon } = await setup(t);
+  await login(host, 'host');
+  const id = await createRoom(host, { bookId: 'b1' });
+  let gs = await room(anon, id);
+  eq(gs.isOwner, false); eq(gs.canControl, false);
+  const guest = gs.listeners.find((l) => l.self);
+  ok(guest);
+  eq(guest.owner, false); eq(guest.canControl, false);
+  eq(typeof guest.id, 'string'); ok(guest.id.length > 0);
+  eq((await anon.post(`/api/rooms/${id}`, { playing: true })).status, 403);
+
+  let r = await host.post(`/api/rooms/${id}`, { listenerControl: { id: guest.id, allowed: true } });
+  ok(r.ok);
+  let state = await r.json();
+  ok(typeof state.serverTime === 'number' && Number.isFinite(state.serverTime));
+  let entry = state.listeners.find((l) => l.id === guest.id);
+  ok(entry); eq(entry.canControl, true);
+  gs = await room(anon, id);
+  eq(gs.canControl, true);
+  entry = gs.listeners.find((l) => l.id === guest.id);
+  ok(entry); eq(entry.canControl, true);
+  r = await anon.post(`/api/rooms/${id}`, { playing: true });
+  ok(r.ok);
+  eq((await r.json()).playing, true);
+  eq((await anon.post(`/api/rooms/${id}`, { guestControl: false })).status, 403);
+
+  r = await host.post(`/api/rooms/${id}`, { listenerControl: { id: guest.id, allowed: false } });
+  ok(r.ok);
+  state = await r.json();
+  entry = state.listeners.find((l) => l.id === guest.id);
+  ok(entry); eq(entry.canControl, false);
+  eq((await anon.post(`/api/rooms/${id}`, { playing: false })).status, 403);
+});
+
+test('room patches bind to the expected listener id header', async (t) => {
+  const { host } = await setup(t);
+  await login(host, 'host');
+  const id = await createRoom(host, { bookId: 'b1' });
+  let state = await room(host, id);
+  const self = state.listeners.find((l) => l.self);
+  ok(self);
+  eq(typeof self.id, 'string'); ok(self.id.length > 0);
+
+  let r = await host.post(
+    `/api/rooms/${id}`,
+    { playing: true },
+    { 'X-LFG-Listener': 'wrong-listener-id' }
+  );
+  eq(r.status, 409);
+  clean(await r.json());
+  state = await room(host, id);
+  eq(state.playing, false);
+
+  r = await host.post(
+    `/api/rooms/${id}`,
+    { playing: true },
+    { 'X-LFG-Listener': self.id }
+  );
+  ok(r.ok);
+  state = await r.json();
+  eq(state.playing, true);
+  clean(state);
+
+  r = await host.post(`/api/rooms/${id}`, { playing: false });
+  ok(r.ok);
+  state = await r.json();
+  eq(state.playing, false);
 });

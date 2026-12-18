@@ -10,15 +10,19 @@ export class ApiError extends Error {
  * Same-origin JSON request. Errors are surfaced as ApiError with the
  * server's `{error}` message when present.
  */
-export async function api(path, { method = 'GET', body, signal } = {}) {
+export async function api(path, { method = 'GET', body, signal, headers } = {}) {
   let res;
+  const baseHeaders =
+    body !== undefined
+      ? { 'Content-Type': 'application/json', Accept: 'application/json' }
+      : { Accept: 'application/json' };
   try {
     res = await fetch(path, {
       method,
       signal,
       credentials: 'same-origin',
       cache: 'no-store',
-      headers: body !== undefined ? { 'Content-Type': 'application/json', Accept: 'application/json' } : { Accept: 'application/json' },
+      headers: headers ? { ...baseHeaders, ...headers } : baseHeaders,
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
   } catch (err) {

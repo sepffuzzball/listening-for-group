@@ -70,9 +70,15 @@ OIDC is opt-in: set `LFG_PUBLIC_URL` to the public root of LFG and `ABS_PUBLIC_U
 1. **Sign in** with ABS credentials, or with **Sign in with OpenID Connect** when configured. LFG keeps the session in memory and uses it to read books and stream media.
 2. **Open a room** from the library, or resume a book from **Continue listening**.
 3. **Invite listeners** with the room link (`/room/<roomId>`). Anyone with the link can join; guests get a generated name and no account is required. A guest can sign in while staying in the room.
-4. **Listen together.** The host controls playback. Guest controls are off by default; the host can enable **Let guests control playback**, after which anyone in the room can play, pause, seek, change speed, and jump chapters. Individual listeners can mute on their own device.
+4. **Listen together.** The host assigns who can control playback ([Listener controls](#listener-controls)); the fixed bottom player offers Chapter/Book seeking and local mute.
 5. **End the room** when finished. The invite link stops working immediately, and progress is saved to the host's and signed-in participants' history.
-6. **Resume later** from history. Resuming opens a new room with a fresh link; the old link stays invalid. The person who resumes becomes the room's new host, and guest controls start off again.
+6. **Resume later** from history. Resuming opens a new room with a fresh link; the old link stays invalid. The person who resumes becomes the room's new host, listener controls start off again, and explicit control decisions are cleared.
+
+## Listener controls
+
+- The host can allow or revoke playback control for specific signed-in accounts or anonymous browser sessions in the current room. Selected listeners can play, pause, seek, skip chapters and change speed, but cannot grant or revoke control or end the room.
+- **Allow all** and **Revoke all** set the room-wide default and clear individual exceptions; the default determines how listeners who join later are treated. Explicit per-listener decisions are preserved across brief disconnects.
+- An individual decision for an anonymous browser session is not carried over when that listener signs in. Resuming a book starts a fresh room and clears all individual control decisions.
 
 ## Library and theme
 
@@ -81,8 +87,9 @@ OIDC is opt-in: set `LFG_PUBLIC_URL` to the public root of LFG and `ABS_PUBLIC_U
 
 ## Sync model
 
-- The server owns the group clock: position, playing state, rate, and chapter/track boundaries. Clients poll room state once per second with one request in flight at a time. If no listener polls for 8 seconds, playback pauses automatically on the server.
-- Browsers play audio through LFG's `/api/rooms/<roomId>/audio/<trackIndex>` endpoint, which proxies `Range` requests to ABS using the server-side ABS login token. LFG does not transcode, so each browser must support the book's source audio format. Each client aligns itself to the shared clock, nudging playback rate for small drift and hard-seeking for large drift.
+- The server owns the group clock: position, playing state, rate, and chapter/track boundaries. Clients subscribe to room updates through `/api/rooms/<roomId>/events` (Server-Sent Events) and also poll room state roughly once per second as a fallback, with one request in flight at a time. Control changes trigger an SSE nudge and an immediate refresh. If no listener polls for 8 seconds, playback pauses automatically on the server.
+- Browsers play audio through LFG's `/api/rooms/<roomId>/audio/<trackIndex>` endpoint, which proxies `Range` requests to ABS using the server-side ABS login token. LFG does not transcode, so each browser must support the book's source audio format. The fixed bottom player provides chapter/book seeking, falling back to track seeking when needed, and local mute.
+- Each client estimates one-way latency from low-RTT samples, realigns after pauses, and aligns itself to the shared clock: small drift is corrected with a temporary proportional playback-rate adjustment of up to about +/-10% of the nominal rate, while large drift is fixed by jumping to the shared position. Synchronization is approximate and does not claim perfect accuracy.
 - Browsers require a user gesture before playing audio. If a room is already playing when a guest joins, LFG shows a **Tap to enable sound** prompt; tapping it unlocks playback and resyncs to the group clock. Returning from a background tab, sleep, or a network drop resyncs the same way.
 - If the connection hiccups, the UI reconnects while local playback keeps going, then snaps back to the shared state.
 
@@ -90,7 +97,7 @@ OIDC is opt-in: set `LFG_PUBLIC_URL` to the public root of LFG and `ABS_PUBLIC_U
 
 - History is stored in SQLite under `DATA_DIR`, one entry per book/session shared by its signed-in participants, with progress and members. Positions are checkpointed while playing and on changes, ending, or idle expiry.
 - Open rooms live in server memory and expire after 30 minutes with no polling activity. Expiry preserves history under the same entry.
-- Each room has its own unguessable `roomId` in the link. Ending or resuming that entry rotates the room id, so previously shared links stop working. Resuming makes the resumer the new host and resets guest controls to off. Previous signed-in participants still share the history entry and can see the active **Room open** link there to rejoin.
+- Each room has its own unguessable `roomId` in the link. Ending or resuming that entry rotates the room id, so previously shared links stop working. Resuming makes the resumer the new host, starts listener controls off again, and clears all explicit per-listener control decisions. Previous signed-in participants still share the history entry and can see the active **Room open** link there to rejoin.
 
 ## Restarts and persistence
 
@@ -153,6 +160,6 @@ kubectl -n lfg rollout restart deployment/listening-for-group
 
 Rollouts happen automatically when a newer matching manifests artifact is published (for example, pushing to `main`); Flux replaces the pod and the old version stops. Because logins and active rooms are in memory, **every rollout - automatic or manual - ends active rooms and signs everyone out** - listeners need the new invite link after the new pod is ready.
 
-Terminate TLS at your own ingress or reverse proxy. Proxies must forward `Range` headers and stream responses without buffering so audio seeking works. Set `COOKIE_SECURE=true` (already set in the Deployment) and keep access logging free of invite links where possible.
+Terminate TLS at your own ingress or reverse proxy. Proxies must forward `Range` headers and stream responses without buffering so audio seeking works. Disable response buffering for Server-Sent Events too, so `/api/rooms/<roomId>/events` updates arrive as they happen (for example `proxy_buffering off` or `X-Accel-Buffering: no`). Set `COOKIE_SECURE=true` (already set in the Deployment) and keep access logging free of invite links where possible.
 
 > These instructions reflect the current commands and manifests; they have not been verified against a live deployment.

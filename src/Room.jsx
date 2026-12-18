@@ -1,39 +1,39 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
-import {
-  Check,
-  Copy,
-  Crown,
-  Gauge,
-  Hand,
-  ListMusic,
-  LogIn,
-  Pause,
-  Play,
-  Radio,
-  RotateCcw,
-  RotateCw,
-  Share2,
-  SkipBack,
-  SkipForward,
-  Square,
-  Unplug,
-  Users,
-  Volume2,
-  VolumeX,
-  WifiOff,
-} from 'lucide-react';
+import { Check, Copy, Hand, ListMusic, LogIn, Radio, RotateCw, Share2, Square, Unplug, Volume2, WifiOff } from 'lucide-react';
 import { api } from './api.js';
 import { Link } from './router.jsx';
 import { clamp, findChapterIndex, findTrackIndex, formatTime } from './format.js';
+import { createRoomClock, playbackCorrection } from './playbackSync.js';
 import Header from './Header.jsx';
 import { SignInForm } from './SignIn.jsx';
-import { Alert, Avatar, Button, Cover, Dialog, Spinner, Switch, Toast, useToast } from './ui.jsx';
-
-const RATES = [0.75, 1, 1.25, 1.5, 1.75, 2];
-const HARD_SEEK_DRIFT = 1.0; // seconds - beyond this we jump
-const NUDGE_DRIFT = 0.15; // seconds - beyond this we gently speed up / slow down
-const NUDGE = 0.06;
+import { Alert, Button, Cover, Dialog, Spinner, Toast, useToast } from './ui.jsx';
+import ListenerPanel from './ListenerPanel.jsx';
+import PlaybackDock from './PlaybackDock.jsx';
 const FATAL = new Set([400, 401, 403, 404, 410]);
+const ROOM_TIMEOUT_MS = 5000;
+const NETWORK_ERROR = 'Can’t reach the server. Check your connection and try again.';
+
+function createRequestSignal(external) {
+  let timedOut = false;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => {
+    timedOut = true;
+    ctrl.abort();
+  }, ROOM_TIMEOUT_MS);
+  const onExternal = () => ctrl.abort();
+  if (external) {
+    if (external.aborted) ctrl.abort();
+    else external.addEventListener('abort', onExternal, { once: true });
+  }
+  return {
+    signal: ctrl.signal,
+    isTimeout: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (external) external.removeEventListener('abort', onExternal);
+    },
+  };
+}
 
 function positionOf(snap, now = performance.now()) {
   if (!snap) return 0;
@@ -48,6 +48,13 @@ function formatRate(r) {
   return `${Number(r).toFixed(2).replace(/\.?0+$/, '')}×`;
 }
 
+function setAudioRate(audio, target, nominal) {
+  const diff = Math.abs(audio.playbackRate - target);
+  if (diff >= 0.003 || (Math.abs(target - nominal) < 1e-9 && diff > 0)) {
+    audio.playbackRate = target;
+  }
+}
+
 export default function Room({ roomId, me, onAuthChange, onSignOut }) {
   const [room, setRoom] = useState(null);
   const [fatal, setFatal] = useState(null);
@@ -57,7 +64,6 @@ export default function Room({ roomId, me, onAuthChange, onSignOut }) {
   const [muted, setMuted] = useState(false);
   const [buffering, setBuffering] = useState(false);
   const [audioIssue, setAudioIssue] = useState(false);
-  const [drag, setDrag] = useState(null);
   const [signInOpen, setSignInOpen] = useState(false);
   const [endOpen, setEndOpen] = useState(false);
   const [ending, setEnding] = useState(false);
@@ -68,6 +74,13 @@ export default function Room({ roomId, me, onAuthChange, onSignOut }) {
   const snapRef = useRef(null);
   const seqRef = useRef(0);
   const appliedRef = useRef(0);
+  const latestMutationSeqRef = useRef(0);
+  const clockRef = useRef(null);
+  if (!clockRef.current) clockRef.current = createRoomClock();
+  const pendingMutationsRef = useRef(0);
+  const mutationQueueRef = useRef(Promise.resolve());
+  const wakePollRef = useRef(() => {});
+  const seekPendingRef = useRef(false);
   const audioRef = useRef(null);
   const loadedIdxRef = useRef(-1);
   const blockedRef = useRef(false);
@@ -81,10 +94,17 @@ export default function Room({ roomId, me, onAuthChange, onSignOut }) {
   const shareUrl = `${window.location.origin}/room/${encodeURIComponent(roomId)}`;
 
   /* ---------- state application (ordered by request sequence) ---------- */
-  const apply = useCallback((data, seq) => {
+  const apply = useCallback((data, seq, at = performance.now()) => {
     if (!data || seq < appliedRef.current) return false;
     appliedRef.current = seq;
-    snapRef.current = { data, at: performance.now() };
+    const prev = snapRef.current;
+    if (prev) {
+      const now = performance.now();
+      const previousPos = positionOf(prev, now);
+      const nextPos = positionOf({ data, at }, now);
+      if (Math.abs(nextPos - previousPos) > 0.12) seekPendingRef.current = true;
+    }
+    snapRef.current = { data, at };
     setRoom(data);
     return true;
   }, []);
@@ -110,34 +130,98 @@ export default function Room({ roomId, me, onAuthChange, onSignOut }) {
 
   /* ---------- polling: one request in flight at a time ---------- */
   useEffect(() => {
+    if (fatal) return undefined;
     let stopped = false;
     let timer = null;
+    let inFlight = false;
+    let dirty = false;
     const ctrl = new AbortController();
     stoppedRef.current = false;
-    const poll = async () => {
+
+    function schedulePoll(delay) {
+      if (stopped) return;
+      clearTimeout(timer);
+      timer = setTimeout(runPoll, delay);
+    }
+
+    function wake() {
+      if (stopped) return;
+      dirty = true;
+      if (inFlight) return;
+      schedulePoll(0);
+    }
+    wakePollRef.current = wake;
+
+    async function runPoll() {
+      timer = null;
+      if (stopped) return;
+      if (inFlight) {
+        dirty = true;
+        return;
+      }
+      inFlight = true;
+      dirty = false;
       const seq = ++seqRef.current;
+      const sentAt = performance.now();
+      const beganDuringWrite = pendingMutationsRef.current > 0;
+      const req = createRequestSignal(ctrl.signal);
       try {
-        const data = await api(roomPath, { signal: ctrl.signal });
+        const data = await api(roomPath, { signal: req.signal });
+        const receivedAt = performance.now();
         if (stopped) return;
-        apply(data, seq);
+        if (!beganDuringWrite && pendingMutationsRef.current === 0 && seq > latestMutationSeqRef.current) {
+          const at = clockRef.current(data && data.serverTime, sentAt, receivedAt);
+          apply(data, seq, at);
+        }
         setNetError(null);
       } catch (err) {
-        if (stopped || err.name === 'AbortError') return;
+        if (stopped) return;
+        if (err.name === 'AbortError' && !req.isTimeout()) return;
         if (FATAL.has(err.status)) {
           handleFatal(err);
           return;
         }
-        setNetError(err.message);
+        setNetError(req.isTimeout() ? NETWORK_ERROR : err.message);
+      } finally {
+        req.cleanup();
+        inFlight = false;
       }
-      if (!stopped) timer = setTimeout(poll, 1000);
+      if (stopped) return;
+      const again = dirty;
+      dirty = false;
+      schedulePoll(again ? 0 : 1000);
+    }
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') wake();
     };
-    poll();
+    document.addEventListener('visibilitychange', onVisibility);
+
+    let events = null;
+    if (typeof EventSource !== 'undefined') {
+      try {
+        events = new EventSource(`${roomPath}/events`);
+        events.onmessage = (event) => {
+          if (event && String(event.data).trim() === 'change') wake();
+        };
+        events.onerror = () => {
+          /* SSE failures are not fatal; the browser reconnects and polling continues */
+        };
+      } catch {
+        events = null;
+      }
+    }
+
+    runPoll();
     return () => {
       stopped = true;
+      wakePollRef.current = () => {};
       ctrl.abort();
       clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (events) events.close();
     };
-  }, [roomPath, retryKey, apply, handleFatal]);
+  }, [roomPath, retryKey, fatal, apply, handleFatal]);
 
   /* ---------- audio engine ---------- */
   const tryPlay = useCallback(() => {
@@ -178,25 +262,52 @@ export default function Room({ roomId, me, onAuthChange, onSignOut }) {
     const pos = positionOf(snap, now);
     const rate = Number(d.rate) || 1;
     const atEnd = d.duration > 0 && pos >= d.duration - 0.05;
+    const shouldPlay = d.playing && !atEnd;
     const idx = findTrackIndex(tracks, pos);
     const track = tracks[idx];
     const local = clamp(pos - track.start, 0, track.duration || Infinity);
 
     // Track transition (or first load)
     if (loadedIdxRef.current !== idx) {
-      if (now < audioRetryAtRef.current) return;
+      if (now < audioRetryAtRef.current) {
+        if (!shouldPlay && !a.paused) a.pause();
+        return;
+      }
       loadedIdxRef.current = idx;
+      if (!shouldPlay) a.pause();
       a.src = `${roomPath}/audio/${idx}`;
-      a.playbackRate = rate;
-      if (d.playing && !atEnd) tryPlay();
+      setAudioRate(a, rate, rate);
+      if (shouldPlay) tryPlay();
       return; // loadedmetadata aligns the position
     }
-    if (a.readyState < 1 || a.seeking) return;
 
-    if (!d.playing || atEnd) {
+    // Stop promptly on pause, even while seeking or before metadata is ready.
+    if (!shouldPlay) {
       if (!a.paused) a.pause();
-      a.playbackRate = rate;
-      if (Math.abs(a.currentTime - local) > 0.25) a.currentTime = local;
+      setAudioRate(a, rate, rate);
+      if (a.readyState < 1 || a.seeking) return;
+      const drift = a.currentTime - local;
+      const starting = seekPendingRef.current;
+      const canSeek = now - lastSeekRef.current > 1500 || Math.abs(drift) > 8;
+      const correction = playbackCorrection({
+        drift,
+        rate,
+        paused: true,
+        starting,
+        previousRate: a.playbackRate,
+        canSeek,
+      });
+      setAudioRate(a, correction.playbackRate, rate);
+      if (correction.seek) {
+        lastSeekRef.current = now;
+        a.currentTime = local;
+      }
+      seekPendingRef.current = false;
+      return;
+    }
+
+    if (a.readyState < 1 || a.seeking) {
+      if (a.paused) tryPlay();
       return;
     }
 
@@ -204,16 +315,22 @@ export default function Room({ roomId, me, onAuthChange, onSignOut }) {
     if (a.ended && local >= (track.duration || 0) - 1.5) return;
 
     const drift = a.currentTime - local;
-    const abs = Math.abs(drift);
-    if (abs > HARD_SEEK_DRIFT && (now - lastSeekRef.current > 1500 || abs > 8)) {
+    const starting = a.paused || seekPendingRef.current;
+    const canSeek = now - lastSeekRef.current > 1500 || Math.abs(drift) > 8;
+    const correction = playbackCorrection({
+      drift,
+      rate,
+      paused: false,
+      starting,
+      previousRate: a.playbackRate,
+      canSeek,
+    });
+    if (correction.seek) {
       lastSeekRef.current = now;
       a.currentTime = local;
-      a.playbackRate = rate;
-    } else if (abs > NUDGE_DRIFT && abs <= HARD_SEEK_DRIFT && !a.paused) {
-      a.playbackRate = rate * (drift > 0 ? 1 - NUDGE : 1 + NUDGE);
-    } else if (abs <= NUDGE_DRIFT) {
-      a.playbackRate = rate;
     }
+    setAudioRate(a, correction.playbackRate, rate);
+    seekPendingRef.current = false;
     if (a.paused) tryPlay();
   }, [roomPath, tryPlay]);
 
@@ -268,28 +385,59 @@ export default function Room({ roomId, me, onAuthChange, onSignOut }) {
 
   /* ---------- controls ---------- */
   const send = useCallback(
-    async (patch) => {
+    (patch) => {
       const snap = snapRef.current;
-      if (!snap) return;
+      if (!snap) return Promise.resolve();
+      const now = performance.now();
+      const identity = (snap.data.listeners || []).find((l) => l.self)?.id;
       const seq = ++seqRef.current;
-      apply({ ...snap.data, position: positionOf(snap), ...patch }, seq); // optimistic
-      try {
-        const data = await api(roomPath, { method: 'POST', body: patch });
-        apply(data, seq);
-      } catch (err) {
-        if (FATAL.has(err.status) && err.status !== 403 && err.status !== 400) {
-          handleFatal(err);
-          return;
-        }
-        showToast(err.message, 'error');
-        // force the next poll to win so we snap back to the true room state
-        appliedRef.current = Math.min(appliedRef.current, seq - 1);
+      latestMutationSeqRef.current = seq;
+      const permissionPatch = 'listenerControl' in patch || 'guestControl' in patch;
+      if (!permissionPatch) {
+        apply({ ...snap.data, position: positionOf(snap, now), ...patch }, seq, now); // optimistic
       }
+      pendingMutationsRef.current += 1;
+      const run = async () => {
+        try {
+          if (stoppedRef.current) return;
+          const currentIdentity = (snapRef.current?.data?.listeners || []).find((l) => l.self)?.id;
+          if (currentIdentity !== identity) return;
+          const headers =
+            identity !== undefined && identity !== null ? { 'X-LFG-Listener': String(identity) } : undefined;
+          const req = createRequestSignal();
+          try {
+            const sentAt = performance.now();
+            const data = await api(roomPath, { method: 'POST', body: patch, headers, signal: req.signal });
+            const receivedAt = performance.now();
+            if (stoppedRef.current) return;
+            if (pendingMutationsRef.current === 1 && latestMutationSeqRef.current === seq) {
+              const at = clockRef.current(data && data.serverTime, sentAt, receivedAt);
+              apply(data, seq, at);
+            }
+          } catch (err) {
+            if (stoppedRef.current) return;
+            if (err.name === 'AbortError' && !req.isTimeout()) return;
+            if (FATAL.has(err.status) && err.status !== 403 && err.status !== 400) {
+              handleFatal(err);
+              return;
+            }
+            showToast(req.isTimeout() ? NETWORK_ERROR : err.message, 'error');
+          } finally {
+            req.cleanup();
+          }
+        } finally {
+          pendingMutationsRef.current -= 1;
+          if (pendingMutationsRef.current === 0 && !stoppedRef.current) wakePollRef.current();
+        }
+      };
+      const next = mutationQueueRef.current.then(run, run);
+      mutationQueueRef.current = next;
+      return next;
     },
     [apply, roomPath, handleFatal, showToast],
   );
 
-  const position = drag ?? positionOf(snapRef.current);
+  const position = positionOf(snapRef.current);
   const duration = room?.duration || 0;
   const chapters = room?.chapters || [];
   const chapterIdx = findChapterIndex(chapters, position);
@@ -305,6 +453,7 @@ export default function Room({ roomId, me, onAuthChange, onSignOut }) {
     send({ playing: next });
     if (next) {
       blockedRef.current = false;
+      sync(); // align paused media to the resumed clock immediately
       tryPlay(); // unlock audio within the user gesture
     }
   };
@@ -318,13 +467,6 @@ export default function Room({ roomId, me, onAuthChange, onSignOut }) {
   const nextChapter = () => {
     const i = findChapterIndex(chapters, positionOf(snapRef.current));
     if (i >= 0 && i < chapters.length - 1) seekTo(chapters[i + 1].start);
-  };
-
-  const commitDrag = () => {
-    if (drag == null) return;
-    const v = drag;
-    setDrag(null);
-    seekTo(v);
   };
 
   const copyLink = async () => {
@@ -363,14 +505,18 @@ export default function Room({ roomId, me, onAuthChange, onSignOut }) {
 
   const endRoom = async () => {
     setEnding(true);
+    const req = createRequestSignal();
     try {
-      await api(`${roomPath}/end`, { method: 'POST', body: {} });
+      await api(`${roomPath}/end`, { method: 'POST', body: {}, signal: req.signal });
       setEndOpen(false);
       stopAudio();
       setFatal({ status: 'ended-by-me' });
     } catch (err) {
-      showToast(err.message, 'error');
+      if (err.name !== 'AbortError' || req.isTimeout()) {
+        showToast(req.isTimeout() ? NETWORK_ERROR : err.message, 'error');
+      }
     } finally {
+      req.cleanup();
       setEnding(false);
     }
   };
@@ -562,11 +708,6 @@ export default function Room({ roomId, me, onAuthChange, onSignOut }) {
     );
   }
 
-  const pct = duration > 0 ? (position / duration) * 100 : 0;
-  const rateOptions = RATES.includes(room.rate) ? RATES : [...RATES, room.rate].sort((a, b) => a - b);
-  const ticks = chapters.length > 1 && chapters.length <= 80 && duration > 0 ? chapters.slice(1) : [];
-  const disabledHint = canControl ? undefined : 'Only the host can control playback';
-
   return (
     <div className="app-shell room-shell">
       {header}
@@ -603,7 +744,7 @@ export default function Room({ roomId, me, onAuthChange, onSignOut }) {
                     <span className="eq" aria-hidden="true"><i /><i /><i /></span> Playing together at {formatRate(room.rate)}
                   </>
                 ) : (
-                  <>Paused{canControl ? '' : ' by the host'}</>
+                  'Paused'
                 )}
               </p>
             </div>
@@ -614,94 +755,43 @@ export default function Room({ roomId, me, onAuthChange, onSignOut }) {
           )}
           {netError && <Alert tone="warning">Connection hiccup &mdash; reconnecting. Playback keeps going locally.</Alert>}
 
-          <div className="scrubber">
-            <div className="scrubber-track" style={{ '--pct': `${pct}%` }}>
-              {ticks.map((c) => (
-                <span key={c.start} className="scrubber-tick" style={{ left: `${(c.start / duration) * 100}%` }} aria-hidden="true" />
-              ))}
-              <input
-                type="range"
-                className="range"
-                min={0}
-                max={Math.max(duration, 1)}
-                step={1}
-                value={Math.min(position, Math.max(duration, 1))}
-                disabled={!canControl}
-                title={disabledHint}
-                aria-label="Seek"
-                aria-valuetext={`${formatTime(position)} of ${formatTime(duration)}`}
-                onChange={(e) => setDrag(Number(e.target.value))}
-                onPointerUp={commitDrag}
-                onKeyUp={commitDrag}
-                onTouchEnd={commitDrag}
-                onBlur={commitDrag}
-              />
-            </div>
-            <div className="scrubber-times">
-              <span>{formatTime(position)}</span>
-              <span>-{formatTime(Math.max(0, duration - position))}</span>
-            </div>
-          </div>
-
-          <div className="transport" role="group" aria-label="Playback controls">
-            <button type="button" className="tbtn" onClick={prevChapter} disabled={!canControl || !chapters.length} aria-label="Previous chapter" title={disabledHint || 'Previous chapter'}>
-              <SkipBack size={20} />
-            </button>
-            <button type="button" className="tbtn tbtn-skip" onClick={() => skip(-15)} disabled={!canControl} aria-label="Back 15 seconds" title={disabledHint || 'Back 15 seconds'}>
-              <RotateCcw size={22} />
-              <span>15</span>
-            </button>
-            <button
-              type="button"
-              className="tbtn-play"
-              onClick={togglePlay}
-              disabled={!canControl}
-              aria-label={room.playing ? 'Pause for everyone' : 'Play for everyone'}
-              title={disabledHint}
-            >
-              {room.playing ? <Pause size={30} fill="currentColor" /> : <Play size={30} fill="currentColor" className="play-icon" />}
-            </button>
-            <button type="button" className="tbtn tbtn-skip" onClick={() => skip(30)} disabled={!canControl} aria-label="Forward 30 seconds" title={disabledHint || 'Forward 30 seconds'}>
-              <RotateCw size={22} />
-              <span>30</span>
-            </button>
-            <button
-              type="button"
-              className="tbtn"
-              onClick={nextChapter}
-              disabled={!canControl || chapterIdx < 0 || chapterIdx >= chapters.length - 1}
-              aria-label="Next chapter"
-              title={disabledHint || 'Next chapter'}
-            >
-              <SkipForward size={20} />
-            </button>
-          </div>
-
-          <div className="player-secondary">
-            <label className="select-wrap" title={disabledHint}>
-              <Gauge size={16} aria-hidden="true" />
-              <span className="sr-only">Playback speed</span>
-              <select className="select" value={room.rate} disabled={!canControl} onChange={(e) => send({ rate: Number(e.target.value) })}>
-                {rateOptions.map((r) => (
-                  <option key={r} value={r}>{formatRate(r)}</option>
-                ))}
-              </select>
-            </label>
-            <button type="button" className={`chip-btn ${muted ? 'is-on' : ''}`} onClick={() => setMuted((m) => !m)} aria-pressed={muted}>
-              {muted ? <VolumeX size={16} aria-hidden="true" /> : <Volume2 size={16} aria-hidden="true" />}
-              {muted ? 'Muted on this device' : 'Mute for me'}
-            </button>
-          </div>
-
           {!canControl && (
             <p className="control-note">
               <Hand size={15} aria-hidden="true" />
-              The host is steering playback. You&rsquo;ll stay in sync automatically.
+              You&rsquo;re listening along &mdash; playback controls are off for you right now. You&rsquo;ll stay in sync automatically.
             </p>
           )}
         </section>
 
+        {chapters.length > 0 && (
+          <section className="panel room-chapters" aria-labelledby="chapters-h">
+            <h2 id="chapters-h" className="panel-title">
+              <ListMusic size={16} aria-hidden="true" /> Chapters
+              <span className="section-count">{chapters.length}</span>
+            </h2>
+            <ol className="chapter-list">
+              {chapters.map((c, i) => (
+                <li key={`${c.start}-${i}`}>
+                  <button
+                    type="button"
+                    className={`chapter ${i === chapterIdx ? 'is-current' : ''}`}
+                    disabled={!canControl}
+                    aria-current={i === chapterIdx ? 'true' : undefined}
+                    onClick={() => seekTo(c.start)}
+                  >
+                    <span className="chapter-num">{i + 1}</span>
+                    <span className="chapter-title">{c.title}</span>
+                    <span className="chapter-time">{formatTime(c.start)}</span>
+                  </button>
+                </li>
+              ))}
+            </ol>
+          </section>
+        )}
+
         <aside className="room-side">
+          <ListenerPanel room={room} send={send} />
+
           <section className="panel" aria-labelledby="share-h">
             <h2 id="share-h" className="panel-title">
               <Share2 size={16} aria-hidden="true" /> Invite listeners
@@ -731,75 +821,30 @@ export default function Room({ roomId, me, onAuthChange, onSignOut }) {
             </section>
           )}
 
-          <section className="panel" aria-labelledby="listeners-h">
-            <h2 id="listeners-h" className="panel-title">
-              <Users size={16} aria-hidden="true" /> Listening now
-              <span className="section-count">{listeners.length}</span>
-            </h2>
-            {signedIn && room.name && <p className="panel-text">You&rsquo;re here as <strong>{room.name}</strong>.</p>}
-            <ul className="listener-list">
-              {listeners.map((l, i) => (
-                <li key={`${l.name}-${i}`} className="listener">
-                  <Avatar name={l.name} size={32} tone={l.owner ? 'host' : undefined} />
-                  <span className="listener-name">
-                    {l.name}
-                    {l.name === room.name && <span className="muted"> (you)</span>}
-                  </span>
-                  {l.owner && (
-                    <span className="badge">
-                      <Crown size={12} aria-hidden="true" /> Host
-                    </span>
-                  )}
-                </li>
-              ))}
-            </ul>
-          </section>
-
           {room.isOwner && (
-            <section className="panel" aria-labelledby="host-h">
-              <h2 id="host-h" className="panel-title">
-                <Crown size={16} aria-hidden="true" /> Host controls
-              </h2>
-              <Switch
-                checked={!!room.guestControl}
-                onChange={(v) => send({ guestControl: v })}
-                label="Let guests control playback"
-                description="Anyone in the room can play, pause, seek and change speed."
-              />
-              <div className="divider" />
+            <div className="room-end">
+              <span className="room-end-text">Done for now? Ending closes the room for everyone.</span>
               <Button variant="danger-outline" size="sm" icon={Square} onClick={() => setEndOpen(true)}>
                 End room for everyone
               </Button>
-            </section>
-          )}
-
-          {chapters.length > 0 && (
-            <section className="panel" aria-labelledby="chapters-h">
-              <h2 id="chapters-h" className="panel-title">
-                <ListMusic size={16} aria-hidden="true" /> Chapters
-                <span className="section-count">{chapters.length}</span>
-              </h2>
-              <ol className="chapter-list">
-                {chapters.map((c, i) => (
-                  <li key={`${c.start}-${i}`}>
-                    <button
-                      type="button"
-                      className={`chapter ${i === chapterIdx ? 'is-current' : ''}`}
-                      disabled={!canControl}
-                      aria-current={i === chapterIdx ? 'true' : undefined}
-                      onClick={() => seekTo(c.start)}
-                    >
-                      <span className="chapter-num">{i + 1}</span>
-                      <span className="chapter-title">{c.title}</span>
-                      <span className="chapter-time">{formatTime(c.start)}</span>
-                    </button>
-                  </li>
-                ))}
-              </ol>
-            </section>
+            </div>
           )}
         </aside>
       </main>
+
+      <PlaybackDock
+        room={room}
+        roomPath={roomPath}
+        position={position}
+        send={send}
+        seekTo={seekTo}
+        togglePlay={togglePlay}
+        prevChapter={prevChapter}
+        nextChapter={nextChapter}
+        skip={skip}
+        muted={muted}
+        setMuted={setMuted}
+      />
 
       {blocked && room.playing && (
         <div className="sound-gate" role="dialog" aria-modal="true" aria-labelledby="gate-h">
